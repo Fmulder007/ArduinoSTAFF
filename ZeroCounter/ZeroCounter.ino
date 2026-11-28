@@ -563,12 +563,14 @@ void loop() {
   if (inputNow != previousInputCount) {
     lastPulseMs = now;
 
-    // Начало нового измерения — снимок непосредственно
-    // перед первым обнаруженным изменением счётчика.
+    // Начало нового измерения — используем текущие снимки
+    // обоих аппаратных счётчиков. Предыдущие снимки могли быть
+    // сделаны до появления сигнала, например перед обновлением OLED.
+    // Это исключает опорное время, в течение которого GP7 ещё молчал.
     if (!measuring) {
-      measurementStartInput = previousInputCount;
-      measurementStartReference = previousReferenceCount;
-      lastUpdateReference = previousReferenceCount;
+      measurementStartInput = inputNow;
+      measurementStartReference = referenceNow;
+      lastUpdateReference = referenceNow;
       measuring = true;
       cntBlinkOn = true;
       lastCntBlinkMs = now;
