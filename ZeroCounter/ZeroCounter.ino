@@ -60,6 +60,10 @@
 // GPS: NEO-6M, UART 9600 8N1 и выход TIMEPULSE 1PPS.
 #define GPS_BAUD                 9600UL
 #define GPS_VALID_TIMEOUT_MS     3000UL
+#define GPS_POLL_RETRY_MS        2000UL
+#define GPS_POLL_INTERVAL_MS     5000UL
+#define GPS_POLL_TIMEOUT_MS      12000UL
+#define GPS_UBX_MAX_PAYLOAD      512U
 #define GPS_SAVE_MIN_SECONDS     120UL
 #define GPS_SAVE_INTERVAL_MS     3600000UL
 #define GPS_SAVE_MIN_CHANGE_UHZ  100000ULL
@@ -525,6 +529,7 @@ static void oledFlush() {
 
 static void oledShowFrequency(uint32_t frequencyHz,
                               bool countActive,
+                              bool gpsPresent,
                               bool gpsValid,
                               uint64_t referenceMicroHz) {
   oledClear();
@@ -562,7 +567,9 @@ static void oledShowFrequency(uint32_t frequencyHz,
   // CNT инвертируется во время активности счёта GP7.
   // SAT инвертируется при свежих достоверных данных GPS.
   oledDrawText("CNT", 4, statusY, countActive);
-  oledDrawText("SAT", 34, statusY, gpsValid);
+  if (gpsPresent) {
+    oledDrawText("SAT", 34, statusY, gpsValid);
+  }
 
   // Нижняя строка показывает скорректированную частоту опоры.
   uint64_t referenceHz =
@@ -625,7 +632,7 @@ static int64_t gSavedCorrectionMicroHz = 0;
 static bool gHasSavedCorrectionThisBoot = false;
 static uint32_t gLastSaveMs = 0;
 
-// Принимаемые NMEA-состояния.
+// Состояние GPS-приёмника и NMEA.
 static char gpsLine[128];
 static size_t gpsLineLength = 0;
 static bool gpsGgaSeen = false;
@@ -635,6 +642,38 @@ static bool gpsRmcValid = false;
 static uint32_t gpsGgaLastMs = 0;
 static uint32_t gpsRmcLastMs = 0;
 static bool gpsDataValid = false;
+
+static bool gpsReceiverPresent = false;
+static uint32_t gpsLastResponseMs = 0;
+static uint32_t gpsLastPollMs = 0;
+
+// Запрос UBX-MON-VER (проверка присутствия без ожидания спутников).
+static const uint8_t gpsVersionPollPacket[8] = {
+  0xB5, 0x62, 0x0A, 0x04, 0x00, 0x00, 0x0E, 0x18
+};
+static uint8_t gpsPollTxIndex = 0;
+static bool gpsPollTxActive = false;
+
+// Общий потоковый разбор NMEA и UBX без выделения большого буфера.
+enum GpsParserState : uint8_t {
+  GPS_PARSER_IDLE,
+  GPS_PARSER_NMEA,
+  GPS_PARSER_UBX_SYNC2,
+  GPS_PARSER_UBX_HEADER,
+  GPS_PARSER_UBX_PAYLOAD,
+  GPS_PARSER_UBX_CKA,
+  GPS_PARSER_UBX_CKB
+};
+
+static GpsParserState gpsParserState = GPS_PARSER_IDLE;
+static uint8_t gpsUbxHeaderIndex = 0;
+static uint8_t gpsUbxClass = 0;
+static uint8_t gpsUbxId = 0;
+static uint16_t gpsUbxPayloadLength = 0;
+static uint16_t gpsUbxPayloadRemaining = 0;
+static uint8_t gpsUbxChecksumA = 0;
+static uint8_t gpsUbxChecksumB = 0;
+static uint8_t gpsUbxReceivedChecksumA = 0;
 
 // Накопительная GPS-калибровка TCXO между фронтами 1PPS.
 static uint32_t gpsProcessedPpsSequence = 0;
@@ -782,6 +821,11 @@ static void gpsTrySaveCorrection(uint32_t now) {
 // NMEA: контрольная сумма, время UTC, дата, GGA и RMC.
 // ------------------------------------------------------------
 
+static void gpsMarkReceiverResponse(uint32_t now) {
+  gpsReceiverPresent = true;
+  gpsLastResponseMs = now;
+}
+
 static int gpsHexValue(char c) {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'A' && c <= 'F') return c - 'A' + 10;
@@ -851,6 +895,7 @@ static void gpsParseSentence(char *sentence, uint32_t now) {
 
   if (checksum != (uint8_t)((high << 4) | low)) return;
 
+  gpsMarkReceiverResponse(now);
   *star = '\0';
 
   char *fields[20];
@@ -885,32 +930,180 @@ static void gpsParseSentence(char *sentence, uint32_t now) {
   }
 }
 
-static void gpsReadSerial(uint32_t now) {
-  while (Serial1.available() > 0) {
-    const char c = (char)Serial1.read();
+static void gpsUbxAddChecksum(uint8_t value) {
+  gpsUbxChecksumA = (uint8_t)(gpsUbxChecksumA + value);
+  gpsUbxChecksumB = (uint8_t)(gpsUbxChecksumB + gpsUbxChecksumA);
+}
 
-    if (c == '$') {
-      gpsLineLength = 0;
-      gpsLine[gpsLineLength++] = c;
-    } else if (c == '\n') {
-      if (gpsLineLength > 0) {
-        gpsLine[gpsLineLength] = '\0';
-        gpsParseSentence(gpsLine, now);
-      }
-      gpsLineLength = 0;
-    } else if (c != '\r' && gpsLineLength > 0) {
-      if (gpsLineLength < sizeof(gpsLine) - 1) {
-        gpsLine[gpsLineLength++] = c;
-      } else {
-        // Слишком длинную строку отбрасываем до следующего '$'.
+static void gpsStartNmeaSentence() {
+  gpsLineLength = 0;
+  gpsLine[gpsLineLength++] = '$';
+  gpsParserState = GPS_PARSER_NMEA;
+}
+
+static void gpsProcessSerialByte(uint8_t value, uint32_t now) {
+  switch (gpsParserState) {
+    case GPS_PARSER_IDLE:
+      if (value == '$') {
+        gpsStartNmeaSentence();
+      } else if (value == 0xB5) {
+        gpsParserState = GPS_PARSER_UBX_SYNC2;
         gpsLineLength = 0;
       }
+      break;
+
+    case GPS_PARSER_NMEA:
+      if (value == 0xB5) {
+        // UBX-пакет может идти между NMEA-строками.
+        gpsLineLength = 0;
+        gpsParserState = GPS_PARSER_UBX_SYNC2;
+      } else if (value == '$') {
+        gpsStartNmeaSentence();
+      } else if (value == '\n') {
+        if (gpsLineLength > 0) {
+          gpsLine[gpsLineLength] = '\0';
+          gpsParseSentence(gpsLine, now);
+        }
+        gpsLineLength = 0;
+        gpsParserState = GPS_PARSER_IDLE;
+      } else if (value != '\r') {
+        if (gpsLineLength < sizeof(gpsLine) - 1) {
+          gpsLine[gpsLineLength++] = (char)value;
+        } else {
+          gpsLineLength = 0;
+          gpsParserState = GPS_PARSER_IDLE;
+        }
+      }
+      break;
+
+    case GPS_PARSER_UBX_SYNC2:
+      if (value == 0x62) {
+        gpsUbxHeaderIndex = 0;
+        gpsUbxClass = 0;
+        gpsUbxId = 0;
+        gpsUbxPayloadLength = 0;
+        gpsUbxChecksumA = 0;
+        gpsUbxChecksumB = 0;
+        gpsParserState = GPS_PARSER_UBX_HEADER;
+      } else if (value == 0xB5) {
+        // Повторный первый байт синхропоследовательности.
+        gpsParserState = GPS_PARSER_UBX_SYNC2;
+      } else if (value == '$') {
+        gpsStartNmeaSentence();
+      } else {
+        gpsParserState = GPS_PARSER_IDLE;
+      }
+      break;
+
+    case GPS_PARSER_UBX_HEADER:
+      gpsUbxAddChecksum(value);
+
+      if (gpsUbxHeaderIndex == 0) {
+        gpsUbxClass = value;
+      } else if (gpsUbxHeaderIndex == 1) {
+        gpsUbxId = value;
+      } else if (gpsUbxHeaderIndex == 2) {
+        gpsUbxPayloadLength = value;
+      } else {
+        gpsUbxPayloadLength |= (uint16_t)value << 8;
+      }
+
+      ++gpsUbxHeaderIndex;
+
+      if (gpsUbxHeaderIndex >= 4) {
+        if (gpsUbxPayloadLength > GPS_UBX_MAX_PAYLOAD) {
+          gpsParserState = GPS_PARSER_IDLE;
+        } else if (gpsUbxPayloadLength == 0) {
+          gpsParserState = GPS_PARSER_UBX_CKA;
+        } else {
+          gpsUbxPayloadRemaining = gpsUbxPayloadLength;
+          gpsParserState = GPS_PARSER_UBX_PAYLOAD;
+        }
+      }
+      break;
+
+    case GPS_PARSER_UBX_PAYLOAD:
+      gpsUbxAddChecksum(value);
+      if (--gpsUbxPayloadRemaining == 0) {
+        gpsParserState = GPS_PARSER_UBX_CKA;
+      }
+      break;
+
+    case GPS_PARSER_UBX_CKA:
+      gpsUbxReceivedChecksumA = value;
+      gpsParserState = GPS_PARSER_UBX_CKB;
+      break;
+
+    case GPS_PARSER_UBX_CKB:
+      if (gpsUbxReceivedChecksumA == gpsUbxChecksumA &&
+          value == gpsUbxChecksumB &&
+          gpsUbxClass == 0x0A &&
+          gpsUbxId == 0x04 &&
+          gpsUbxPayloadLength >= 70 &&
+          ((gpsUbxPayloadLength - 70) % 30) == 0) {
+        // u-blox 6 MON-VER: 70 байт + блоки расширения по 30 байт.
+        gpsMarkReceiverResponse(now);
+      }
+
+      gpsParserState = GPS_PARSER_IDLE;
+      break;
+  }
+}
+
+static void gpsReadSerial(uint32_t now) {
+  while (Serial1.available() > 0) {
+    const int value = Serial1.read();
+    if (value >= 0) {
+      gpsProcessSerialByte((uint8_t)value, now);
     }
+  }
+}
+
+static void gpsUpdateReceiverPresence(uint32_t now) {
+  if (gpsReceiverPresent &&
+      (uint32_t)(now - gpsLastResponseMs) > GPS_POLL_TIMEOUT_MS) {
+    gpsReceiverPresent = false;
+    gpsDataValid = false;
+    gpsGgaSeen = false;
+    gpsRmcSeen = false;
+    gpsGgaValid = false;
+    gpsRmcValid = false;
+    gpsCalibrationActive = false;
+    gpsCalibrationSeconds = 0;
+  }
+}
+
+static void gpsSendVersionPoll(uint32_t now) {
+  if (!gpsPollTxActive) {
+    const uint32_t pollInterval =
+        gpsReceiverPresent ? GPS_POLL_INTERVAL_MS : GPS_POLL_RETRY_MS;
+
+    if ((uint32_t)(now - gpsLastPollMs) < pollInterval) {
+      return;
+    }
+
+    gpsPollTxIndex = 0;
+    gpsPollTxActive = true;
+  }
+
+  // Serial1.availableForWrite() на Arduino-Pico сообщает, готов ли
+  // аппаратный UART принять ещё один байт. Не ждём освобождения FIFO.
+  while (gpsPollTxActive &&
+         gpsPollTxIndex < sizeof(gpsVersionPollPacket) &&
+         Serial1.availableForWrite() > 0) {
+    Serial1.write(gpsVersionPollPacket[gpsPollTxIndex]);
+    ++gpsPollTxIndex;
+  }
+
+  if (gpsPollTxIndex >= sizeof(gpsVersionPollPacket)) {
+    gpsPollTxActive = false;
+    gpsLastPollMs = now;
   }
 }
 
 static void gpsUpdateValidity(uint32_t now) {
   gpsDataValid =
+      gpsReceiverPresent &&
       gpsGgaSeen && gpsRmcSeen &&
       gpsGgaValid && gpsRmcValid &&
       (uint32_t)(now - gpsGgaLastMs) <= GPS_VALID_TIMEOUT_MS &&
@@ -1001,6 +1194,7 @@ void setup() {
   Serial1.setRX(PIN_GPS_UART_RX);
   Serial1.setFIFOSize(128);
   Serial1.begin(GPS_BAUD);
+  gpsLastPollMs = millis() - GPS_POLL_RETRY_MS;
 
   pinMode(PIN_GPS_PPS, INPUT);
   attachInterrupt(digitalPinToInterrupt(PIN_GPS_PPS),
@@ -1020,7 +1214,7 @@ void setup() {
   readGpsPpsSnapshot(gpsProcessedPpsSequence,
                      initialPpsReferenceCount);
 
-  oledShowFrequency(0, false, false, gWorkingReferenceMicroHz);
+  oledShowFrequency(0, false, false, false, gWorkingReferenceMicroHz);
 }
 
 // ============================================================
@@ -1030,9 +1224,11 @@ void setup() {
 void loop() {
   const uint32_t now = millis();
 
-  // NMEA разбирается в основном цикле, без String и динамической памяти.
+  // NMEA и UBX разбираются потоково, без ожидания и динамической памяти.
   gpsReadSerial(now);
+  gpsUpdateReceiverPresence(now);
   gpsUpdateValidity(now);
+  gpsSendVersionPoll(now);
 
   // Аппаратные PWM-счётчики продолжают считать независимо от loop().
   const uint64_t inputNow =
@@ -1132,6 +1328,7 @@ void loop() {
 
     oledShowFrequency(displayedFrequencyHz,
                       cntBlinkOn,
+                      gpsReceiverPresent,
                       gpsDataValid,
                       gWorkingReferenceMicroHz);
   }
