@@ -1039,9 +1039,9 @@ static void gpsProcessSerialByte(uint8_t value, uint32_t now) {
           value == gpsUbxChecksumB &&
           gpsUbxClass == 0x0A &&
           gpsUbxId == 0x04 &&
-          gpsUbxPayloadLength >= 70 &&
-          ((gpsUbxPayloadLength - 70) % 30) == 0) {
-        // u-blox 6 MON-VER: 70 байт + блоки расширения по 30 байт.
+          gpsUbxPayloadLength >= 40 &&
+          ((gpsUbxPayloadLength - 40) % 30) == 0) {
+        // MON-VER: базовый блок 40 или 70 байт, расширения по 30 байт.
         gpsMarkReceiverResponse(now);
       }
 
