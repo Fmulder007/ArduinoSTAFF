@@ -1,6 +1,9 @@
 /*
   ZeroCounter — частотомер для Waveshare RP2040-Zero
-  Версия 0.3.1
+  Версия 0.3.2
+
+  В версии 0.3.2 добавлено:
+    - синхронное мигание CNT и SAT от общей фазы.
 
   В версии 0.3.0 добавлены:
     - приём NMEA по UART0 и контроль действительности GPS;
@@ -128,7 +131,7 @@
 // Период обновления индикации и тайм-аут пропадания импульсов.
 #define DISPLAY_INTERVAL_MS  100UL
 #define SIGNAL_TIMEOUT_MS    100UL
-#define CNT_BLINK_INTERVAL_MS 250UL // Переключение каждые 250 мс: 2 мигания в секунду.
+#define STATUS_BLINK_INTERVAL_MS 250UL // Общая фаза CNT/SAT: переключение каждые 250 мс.
 
 static_assert((PIN_INPUT_B & 1u) == 1u,
               "PIN_INPUT_B must be a PWM channel B pin");
@@ -529,9 +532,9 @@ static void oledFlush() {
 }
 
 static void oledShowFrequency(uint32_t frequencyHz,
-                              bool countActive,
+                              bool countInverted,
                               bool gpsPresent,
-                              bool gpsValid,
+                              bool gpsInverted,
                               uint64_t referenceMicroHz) {
   oledClear();
 
@@ -565,11 +568,10 @@ static void oledShowFrequency(uint32_t frequencyHz,
     }
   }
 
-  // CNT инвертируется во время активности счёта GP7.
-  // SAT инвертируется при свежих достоверных данных GPS.
-  oledDrawText("CNT", 4, statusY, countActive);
+  // CNT и SAT используют одну фазу мигания, но включаются независимо.
+  oledDrawText("CNT", 4, statusY, countInverted);
   if (gpsPresent) {
-    oledDrawText("SAT", 34, statusY, gpsValid);
+    oledDrawText("SAT", 34, statusY, gpsInverted);
   }
 
   // Нижняя строка показывает скорректированную частоту опоры.
@@ -620,8 +622,9 @@ static bool measurementPending = false;
 static uint64_t measurementPendingReference = 0;
 
 static bool measuring = false;
-static bool cntBlinkOn = false;
-static uint32_t lastCntBlinkMs = 0;
+static bool blinkPhaseOn = true;
+static bool blinkPhaseActive = false;
+static uint32_t lastBlinkMs = 0;
 
 static uint32_t displayedFrequencyHz = 0;
 
@@ -766,7 +769,6 @@ static void resetCountersAfterFlashWrite() {
 
   measurementPending = false;
   measuring = false;
-  cntBlinkOn = false;
   displayedFrequencyHz = 0;
 
   lastPulseMs = millis();
@@ -1209,7 +1211,7 @@ void setup() {
   const uint32_t now = millis();
   lastPulseMs = now;
   lastDisplayMs = now;
-  lastCntBlinkMs = now;
+  lastBlinkMs = now;
 
   uint64_t initialPpsReferenceCount;
   readGpsPpsSnapshot(gpsProcessedPpsSequence,
@@ -1246,8 +1248,6 @@ void loop() {
     if (!measuring && !measurementPending) {
       measurementPending = true;
       measurementPendingReference = referenceNow;
-      cntBlinkOn = true;
-      lastCntBlinkMs = now;
       displayedFrequencyHz = 0;
     }
   }
@@ -1260,19 +1260,29 @@ void loop() {
       (uint32_t)(now - lastPulseMs) >= SIGNAL_TIMEOUT_MS) {
     measuring = false;
     measurementPending = false;
-    cntBlinkOn = false;
     displayedFrequencyHz = 0;
   }
 
-  // CNT мигает во время подготовительного окна и измерения.
-  // Полный цикл (включено + выключено) занимает 500 мс.
-  if (measuring || measurementPending) {
-    while ((uint32_t)(now - lastCntBlinkMs) >= CNT_BLINK_INTERVAL_MS) {
-      lastCntBlinkMs += CNT_BLINK_INTERVAL_MS;
-      cntBlinkOn = !cntBlinkOn;
+  // Общая фаза мигания CNT и SAT переключается каждые 250 мс.
+  // Каждый индикатор использует её только при своём активном условии.
+  const bool blinkNeeded =
+      measuring || measurementPending || gpsDataValid;
+
+  if (blinkNeeded) {
+    if (!blinkPhaseActive) {
+      blinkPhaseActive = true;
+      blinkPhaseOn = true;
+      lastBlinkMs = now;
+    }
+
+    while ((uint32_t)(now - lastBlinkMs) >= STATUS_BLINK_INTERVAL_MS) {
+      lastBlinkMs += STATUS_BLINK_INTERVAL_MS;
+      blinkPhaseOn = !blinkPhaseOn;
     }
   } else {
-    cntBlinkOn = false;
+    blinkPhaseActive = false;
+    blinkPhaseOn = true;
+    lastBlinkMs = now;
   }
 
   // GPS-калибровка выполняется по фронтам 1PPS.
@@ -1328,9 +1338,9 @@ void loop() {
     lastDisplayMs += DISPLAY_INTERVAL_MS;
 
     oledShowFrequency(displayedFrequencyHz,
-                      cntBlinkOn,
+                      (measuring || measurementPending) && blinkPhaseOn,
                       gpsReceiverPresent,
-                      gpsDataValid,
+                      gpsDataValid && blinkPhaseOn,
                       gWorkingReferenceMicroHz);
   }
 }
