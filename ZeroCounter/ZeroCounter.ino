@@ -6,7 +6,8 @@
     OLED переведён на I2C1 (Wire1), GP14/GP15, скорость 100 кГц.
     Все обращения OLED-драйвера используют макрос OLED_WIRE.
 
-  Сейчас реализован только ВЧ-вход B.
+  Реализованы ВЧ-вход B, GPS-калибровка TCXO по 1PPS
+  и трёхстрочная индикация OLED.
   НЧ-вход A будет добавлен отдельно.
 
   Измерение:
@@ -984,8 +985,9 @@ void setup() {
   lastDisplayMs = now;
   lastCntBlinkMs = now;
 
+  uint64_t initialPpsReferenceCount;
   readGpsPpsSnapshot(gpsProcessedPpsSequence,
-                     gGpsPpsReferenceCount);
+                     initialPpsReferenceCount);
 
   oledShowFrequency(0, false, false, gWorkingReferenceMicroHz);
 }
