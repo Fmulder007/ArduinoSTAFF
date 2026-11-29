@@ -574,33 +574,56 @@ static void oledShowFrequency(uint32_t frequencyHz,
     oledDrawText("SAT", 34, statusY, gpsInverted);
   }
 
-  // Нижняя строка показывает скорректированную частоту опоры.
-  uint64_t referenceHz =
-      (referenceMicroHz + REF_FREQ_SCALE / 2ULL) / REF_FREQ_SCALE;
+  // Нижняя строка показывает скорректированную частоту опоры
+  // с шестью знаками после точки. Значение берётся напрямую в микроГц.
+  const uint64_t referenceHz = referenceMicroHz / REF_FREQ_SCALE;
+  uint32_t referenceFraction =
+      (uint32_t)(referenceMicroHz % REF_FREQ_SCALE);
 
+  // Сохраняем цифры целой части в обратном порядке.
   char reversed[12];
-  char referenceText[16];
   uint8_t digitCount = 0;
+  uint64_t integerPart = referenceHz;
 
   do {
-    reversed[digitCount++] = (char)('0' + (referenceHz % 10ULL));
-    referenceHz /= 10ULL;
-  } while (referenceHz && digitCount < sizeof(reversed));
+    reversed[digitCount++] = (char)('0' + (integerPart % 10ULL));
+    integerPart /= 10ULL;
+  } while (integerPart && digitCount < sizeof(reversed));
 
-  uint8_t pos = 0;
-  while (digitCount > 0) {
-    referenceText[pos++] = reversed[--digitCount];
+  // Ширина: цифры с обычными интервалами, небольшие
+  // дополнительные промежутки между группами тысяч,
+  // плюс место для точки размером 2x2 пикселя.
+  const uint8_t groupCount = (digitCount - 1) / 3;
+  const int textWidth =
+      (int)(6 * (digitCount + 6) - 1 + groupCount * 2 + 2);
+  int x = (128 - textWidth) / 2;
+
+  // Целая часть с разделением троек разрядов.
+  for (int i = (int)digitCount - 1; i >= 0; --i) {
+    if (i < (int)digitCount - 1 && ((i + 1) % 3) == 0) {
+      x += 2;
+    }
+
+    oledDrawDigit((uint8_t)(reversed[i] - '0'), x, referenceY, 1);
+    x += 6;
   }
 
-  referenceText[pos++] = ' ';
-  referenceText[pos++] = 'H';
-  referenceText[pos++] = 'Z';
-  referenceText[pos] = '\0';
+  // Десятичная точка в нижней части строки.
+  oledFillRect(x - 1, referenceY + 5, 2, 2);
+  x += 2;
 
-  const int textWidth = (int)(pos * 6 - 1);
-  const int referenceX = (128 - textWidth) / 2;
-  oledDrawText(referenceText, referenceX, referenceY);
+  // Ровно шесть цифр дробной части, включая ведущие нули.
+  uint32_t fractionalDivisor = 100000UL;
 
+  for (uint8_t i = 0; i < 6; ++i) {
+    const uint8_t digit =
+        (uint8_t)(referenceFraction / fractionalDivisor);
+
+    referenceFraction %= fractionalDivisor;
+    oledDrawDigit(digit, x, referenceY, 1);
+    x += 6;
+    fractionalDivisor /= 10UL;
+  }
   oledFlush();
 }
 
