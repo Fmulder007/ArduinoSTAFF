@@ -1,6 +1,6 @@
 /*
   ZeroCounter — частотомер для Waveshare RP2040-Zero
-  Версия 0.2.0
+  Версия 0.3.0
 
   Изменение 2026-11-26 13:36:32 (+10:00), строки 79–81, 298–312, 438–445:
     OLED переведён на I2C1 (Wire1), GP14/GP15, скорость 100 кГц.
@@ -26,6 +26,7 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+#include <EEPROM.h>
 #include <string.h>
 
 #include <hardware/gpio.h>
@@ -51,6 +52,19 @@
 
 // Ориентировочная длительность опорного окна, мс.
 #define GATE_MS           100UL
+
+// GPS: NEO-6M, UART 9600 8N1 и выход TIMEPULSE 1PPS.
+#define GPS_BAUD                 9600UL
+#define GPS_VALID_TIMEOUT_MS     3000UL
+#define GPS_SAVE_MIN_SECONDS     120UL
+#define GPS_SAVE_INTERVAL_MS     3600000UL
+#define GPS_SAVE_MIN_CHANGE_UHZ  100000ULL
+#define GPS_SAVE_IDLE_MS         1000UL
+
+// Масштаб рабочей частоты опоры: 1 единица = 1 микроГц.
+#define REF_FREQ_SCALE           1000000ULL
+#define EEPROM_SIZE              64
+#define EEPROM_CORRECTION_ADDR   0
 
 // Окно счёта в импульсах опоры: REF_FREQ_HZ * GATE_MS / 1000.
 // Приведение к uint64_t обязательно: произведение может
@@ -97,9 +111,10 @@
 // GPIO9 = PWM slice 4, канал B.
 #define PIN_REFERENCE      9
 
-// Цифровой вход готовности термостата опоры.
-// HIGH = термостат сообщает о готовности.
-#define PIN_REF_READY      12
+// GPS NEO-6M: TIMEPULSE 1PPS и UART0.
+#define PIN_GPS_PPS        26
+#define PIN_GPS_UART_TX    28
+#define PIN_GPS_UART_RX    29
 
 // Период обновления индикации и тайм-аут пропадания импульсов.
 #define DISPLAY_INTERVAL_MS  100UL
@@ -198,14 +213,31 @@ static uint64_t readExtendedCounter(uint slice,
   return (wraps << 16) | after;
 }
 
+// Захват значения счётчика TCXO непосредственно на фронте GPS 1PPS.
+static volatile uint64_t gGpsPpsReferenceCount = 0;
+static volatile uint32_t gGpsPpsSequence = 0;
+
+static void gpsPpsISR() {
+  gGpsPpsReferenceCount =
+      readExtendedCounter(gReferenceSlice, gReferenceWraps);
+  ++gGpsPpsSequence;
+}
+
+static void readGpsPpsSnapshot(uint32_t &sequence, uint64_t &referenceCount) {
+  const uint32_t irqState = save_and_disable_interrupts();
+  sequence = gGpsPpsSequence;
+  referenceCount = gGpsPpsReferenceCount;
+  restore_interrupts(irqState);
+}
+
 // ============================================================
 // ЦЕЛОЧИСЛЕННЫЙ РАСЧЁТ ЧАСТОТЫ
 // ============================================================
 
 // Вычисляет floor(a * b / divisor) и остаток.
-// Предполагается: a < divisor. Умножение не переполняет uint64_t.
+// Предполагается: a < divisor. Промежуточные значения не переполняются.
 static void multiplyFractionDivide(uint64_t a,
-                                   uint32_t b,
+                                   uint64_t b,
                                    uint64_t divisor,
                                    uint64_t &quotient,
                                    uint64_t &remainder) {
@@ -213,11 +245,9 @@ static void multiplyFractionDivide(uint64_t a,
   uint64_t r = 0;
 
   // Двоичное умножение с делением по ходу вычисления.
-  // Все промежуточные остатки остаются меньше divisor.
-  for (int bit = 31; bit >= 0; --bit) {
+  for (int bit = 63; bit >= 0; --bit) {
     q <<= 1;
 
-    // r = (2 * r) % divisor, с учётом переноса в частное.
     const uint64_t twiceLimit = divisor - r;
     if (r >= twiceLimit) {
       r -= twiceLimit;
@@ -226,8 +256,7 @@ static void multiplyFractionDivide(uint64_t a,
       r += r;
     }
 
-    if ((b >> bit) & 1u) {
-      // r = (r + a) % divisor, с учётом переноса в частное.
+    if ((b >> bit) & 1ULL) {
       const uint64_t addLimit = divisor - a;
       if (r >= addLimit) {
         r -= addLimit;
@@ -242,12 +271,13 @@ static void multiplyFractionDivide(uint64_t a,
   remainder = r;
 }
 
-// Округление результата до ближайшего целого герца.
-// Все вычисления выполняются целочисленно.
-static uint64_t multiplyDivideRound(uint64_t a,
-                                    uint32_t b,
-                                    uint64_t divisor) {
-  if (divisor == 0) {
+// Округление (a * b / divisor) / scale до ближайшего целого.
+// b содержит рабочую частоту опоры в микроГц; float/double не используются.
+static uint64_t multiplyDivideRoundScaled(uint64_t a,
+                                          uint64_t b,
+                                          uint64_t divisor,
+                                          uint64_t scale) {
+  if (divisor == 0 || scale == 0) {
     return 0;
   }
 
@@ -256,18 +286,46 @@ static uint64_t multiplyDivideRound(uint64_t a,
 
   uint64_t fractionalQuotient = 0;
   uint64_t fractionalRemainder = 0;
-
   multiplyFractionDivide(part, b, divisor,
                          fractionalQuotient,
                          fractionalRemainder);
 
-  uint64_t result = whole * (uint64_t)b + fractionalQuotient;
+  const uint64_t scaledResult =
+      whole * b + fractionalQuotient;
 
-  // Округление половины вверх без вычисления 2 * remainder.
-  const uint64_t roundThreshold =
-      (divisor >> 1) + (divisor & 1u);
+  uint64_t result = scaledResult / scale;
+  const uint64_t remainder = scaledResult % scale;
+  const uint64_t roundThreshold = (scale >> 1) + (scale & 1ULL);
 
-  if (fractionalRemainder >= roundThreshold) {
+  if (remainder >= roundThreshold) {
+    ++result;
+  }
+
+  return result;
+}
+
+// Оценка частоты TCXO: totalTicks * REF_FREQ_SCALE / elapsedSeconds.
+static uint64_t calculateReferenceMicroHz(uint64_t totalTicks,
+                                          uint32_t elapsedSeconds) {
+  if (elapsedSeconds == 0) {
+    return (uint64_t)REF_FREQ_HZ * REF_FREQ_SCALE;
+  }
+
+  const uint64_t whole = totalTicks / elapsedSeconds;
+  const uint64_t part = totalTicks % elapsedSeconds;
+
+  uint64_t fractionalQuotient = 0;
+  uint64_t fractionalRemainder = 0;
+  multiplyFractionDivide(part, REF_FREQ_SCALE, elapsedSeconds,
+                         fractionalQuotient,
+                         fractionalRemainder);
+
+  uint64_t result = whole * REF_FREQ_SCALE + fractionalQuotient;
+  const uint64_t threshold =
+      ((uint64_t)elapsedSeconds >> 1) +
+      ((uint64_t)elapsedSeconds & 1ULL);
+
+  if (fractionalRemainder >= threshold) {
     ++result;
   }
 
@@ -299,9 +357,8 @@ static const uint8_t glyphZ[5] = {0x41, 0x61, 0x51, 0x49, 0x46};
 static const uint8_t glyphC[5] = {0x3E, 0x41, 0x41, 0x41, 0x22};
 static const uint8_t glyphN[5] = {0x7F, 0x04, 0x08, 0x10, 0x7F};
 static const uint8_t glyphT[5] = {0x01, 0x01, 0x7F, 0x01, 0x01};
-static const uint8_t glyphR[5] = {0x7F, 0x09, 0x19, 0x29, 0x46};
-static const uint8_t glyphE[5] = {0x7F, 0x49, 0x49, 0x49, 0x41};
-static const uint8_t glyphF[5] = {0x7F, 0x09, 0x09, 0x09, 0x01};
+static const uint8_t glyphS[5] = {0x26, 0x49, 0x49, 0x49, 0x32};
+static const uint8_t glyphA[5] = {0x7E, 0x11, 0x11, 0x11, 0x7E};
 
 static void oledCommandList(const uint8_t *commands, size_t count) {
   OLED_WIRE.beginTransmission(OLED_I2C_ADDRESS);
@@ -382,20 +439,39 @@ static void oledDrawDigit(uint8_t digit, int x, int y, uint8_t scale) {
 }
 
 static const uint8_t *oledGlyph(char c) {
+  if (c >= '0' && c <= '9') {
+    return digitFont[(uint8_t)(c - '0')];
+  }
+
   switch (c) {
     case 'H': return glyphH;
     case 'Z': return glyphZ;
     case 'C': return glyphC;
     case 'N': return glyphN;
     case 'T': return glyphT;
-    case 'R': return glyphR;
-    case 'E': return glyphE;
-    case 'F': return glyphF;
+    case 'S': return glyphS;
+    case 'A': return glyphA;
     default:  return nullptr;
   }
 }
 
-static void oledDrawText(const char *text, int x, int y) {
+static void oledClearPixel(int x, int y) {
+  if (x < 0 || x >= 128 || y < 0 || y >= OLED_HEIGHT) {
+    return;
+  }
+
+  oledBuffer[x + (y >> 3) * 128] &=
+      (uint8_t)~(1u << (y & 7));
+}
+
+static void oledDrawText(const char *text, int x, int y,
+                         bool inverted = false) {
+  const size_t length = strlen(text);
+
+  if (inverted && length > 0) {
+    oledFillRect(x, y, (int)(length * 6 - 1), 7);
+  }
+
   while (*text) {
     const uint8_t *glyph = oledGlyph(*text++);
 
@@ -403,7 +479,11 @@ static void oledDrawText(const char *text, int x, int y) {
       for (uint8_t column = 0; column < 5; ++column) {
         for (uint8_t row = 0; row < 7; ++row) {
           if (glyph[column] & (1u << row)) {
-            oledPixel(x + column, y + row);
+            if (inverted) {
+              oledClearPixel(x + column, y + row);
+            } else {
+              oledPixel(x + column, y + row);
+            }
           }
         }
       }
@@ -413,64 +493,23 @@ static void oledDrawText(const char *text, int x, int y) {
   }
 }
 
-static void oledDrawIndicator(int cx, int cy, bool active) {
-  // Квадрат 7x7 пикселей: залитый или только контур.
-  const int halfSize = 3;
-
-  if (active) {
-    oledFillRect(cx - halfSize, cy - halfSize, 7, 7);
-    return;
-  }
-
-  for (int offset = -halfSize; offset <= halfSize; ++offset) {
-    oledPixel(cx + offset, cy - halfSize);
-    oledPixel(cx + offset, cy + halfSize);
-    oledPixel(cx - halfSize, cy + offset);
-    oledPixel(cx + halfSize, cy + offset);
-  }
-}
-
-static void oledFlush() {
-  const uint8_t addressCommands[] = {
-    0x21, 0x00, 0x7F, // Column address 0..127
-    0x22, 0x00, (OLED_HEIGHT / 8) - 1 // Page address
-  };
-
-  oledCommandList(addressCommands, sizeof(addressCommands));
-
-  // 31 байт данных + управляющий байт помещаются даже
-  // в стандартный 32-байтовый буфер Wire.
-  for (size_t offset = 0; offset < sizeof(oledBuffer); offset += 31) {
-    const size_t remaining = sizeof(oledBuffer) - offset;
-    const size_t chunk = (remaining > 31) ? 31 : remaining;
-
-    OLED_WIRE.beginTransmission(OLED_I2C_ADDRESS);
-    OLED_WIRE.write(0x40);
-
-    for (size_t i = 0; i < chunk; ++i) {
-      OLED_WIRE.write(oledBuffer[offset + i]);
-    }
-
-    OLED_WIRE.endTransmission();
-  }
-}
-
 static void oledShowFrequency(uint32_t frequencyHz,
                               bool countActive,
-                              bool referenceReady) {
+                              bool gpsValid,
+                              uint64_t referenceMicroHz) {
   oledClear();
 
 #if OLED_HEIGHT == 32
   const int frequencyY = 1;
-  const int statusY = 23;
+  const int statusY = 16;
+  const int referenceY = 24;
 #else
-  const int frequencyY = 3;
-  const int statusY = 50;
+  const int frequencyY = 5;
+  const int statusY = 34;
+  const int referenceY = 48;
 #endif
 
-  // Девять цифр всегда остаются на одном месте.
-  // Между цифрами внутри тройки — 2 пикселя,
-  // между группами тысяч — 8 пикселей.
+  // Девять цифр основной частоты всегда остаются на одном месте.
   char digits[10];
 
   for (int i = 8; i >= 0; --i) {
@@ -490,18 +529,43 @@ static void oledShowFrequency(uint32_t frequencyHz,
     }
   }
 
-  // Нижняя строка: подписи и индикаторы счётчика и опоры.
-  oledDrawText("CNT", 16, statusY);
-  oledDrawIndicator(43, statusY + 3, countActive);
+  // CNT инвертируется во время активности счёта GP7.
+  // SAT инвертируется при свежих достоверных данных GPS.
+  oledDrawText("CNT", 4, statusY, countActive);
+  oledDrawText("SAT", 34, statusY, gpsValid);
 
-  oledDrawText("REF", 79, statusY);
-  oledDrawIndicator(106, statusY + 3, referenceReady);
+  // Нижняя строка показывает скорректированную частоту опоры.
+  uint64_t referenceHz =
+      (referenceMicroHz + REF_FREQ_SCALE / 2ULL) / REF_FREQ_SCALE;
+
+  char reversed[12];
+  char referenceText[16];
+  uint8_t digitCount = 0;
+
+  do {
+    reversed[digitCount++] = (char)('0' + (referenceHz % 10ULL));
+    referenceHz /= 10ULL;
+  } while (referenceHz && digitCount < sizeof(reversed));
+
+  uint8_t pos = 0;
+  while (digitCount > 0) {
+    referenceText[pos++] = reversed[--digitCount];
+  }
+
+  referenceText[pos++] = ' ';
+  referenceText[pos++] = 'H';
+  referenceText[pos++] = 'Z';
+  referenceText[pos] = '\0';
+
+  const int textWidth = (int)(pos * 6 - 1);
+  const int referenceX = (128 - textWidth) / 2;
+  oledDrawText(referenceText, referenceX, referenceY);
 
   oledFlush();
 }
 
 // ============================================================
-// СОСТОЯНИЕ ИЗМЕРЕНИЯ
+// СОСТОЯНИЕ ИЗМЕРЕНИЯ И GPS
 // ============================================================
 
 static uint64_t previousInputCount = 0;
@@ -509,9 +573,6 @@ static uint64_t previousReferenceCount = 0;
 
 static uint64_t measurementStartInput = 0;
 static uint64_t measurementStartReference = 0;
-
-// Снимок опорного счётчика на момент последнего обновления
-// показаний: границы обновлений привязаны к опоре.
 static uint64_t lastUpdateReference = 0;
 
 static uint32_t lastPulseMs = 0;
@@ -526,15 +587,392 @@ static uint32_t lastCntBlinkMs = 0;
 
 static uint32_t displayedFrequencyHz = 0;
 
+// Рабочая частота хранится в микроГц. REF_FREQ_HZ остаётся
+// единственным номинальным значением, задаваемым пользователем.
+static uint64_t gWorkingReferenceMicroHz =
+    (uint64_t)REF_FREQ_HZ * REF_FREQ_SCALE;
+static int64_t gSavedCorrectionMicroHz = 0;
+static bool gHasSavedCorrectionThisBoot = false;
+static uint32_t gLastSaveMs = 0;
+
+// Принимаемые NMEA-состояния.
+static char gpsLine[128];
+static size_t gpsLineLength = 0;
+static bool gpsGgaSeen = false;
+static bool gpsRmcSeen = false;
+static bool gpsGgaValid = false;
+static bool gpsRmcValid = false;
+static uint32_t gpsGgaLastMs = 0;
+static uint32_t gpsRmcLastMs = 0;
+static bool gpsDataValid = false;
+
+// Накопительная GPS-калибровка TCXO между фронтами 1PPS.
+static uint32_t gpsProcessedPpsSequence = 0;
+static bool gpsCalibrationActive = false;
+static uint64_t gpsCalibrationStartReference = 0;
+static uint64_t gpsCalibrationLastReference = 0;
+static uint32_t gpsCalibrationStartSequence = 0;
+static uint32_t gpsCalibrationSeconds = 0;
+
+// ------------------------------------------------------------
+// EEPROM: сохраняется поправка относительно REF_FREQ_HZ.
+// Поэтому при изменении номинала достаточно изменить один define.
+// ------------------------------------------------------------
+
+static int64_t getReferenceCorrectionMicroHz(uint64_t referenceMicroHz) {
+  const uint64_t nominalMicroHz =
+      (uint64_t)REF_FREQ_HZ * REF_FREQ_SCALE;
+
+  if (referenceMicroHz >= nominalMicroHz) {
+    return (int64_t)(referenceMicroHz - nominalMicroHz);
+  }
+
+  return -(int64_t)(nominalMicroHz - referenceMicroHz);
+}
+
+static uint64_t absoluteDifferenceInt64(int64_t a, int64_t b) {
+  return (a >= b) ? (uint64_t)(a - b) : (uint64_t)(b - a);
+}
+
+static void applySavedReferenceCorrection() {
+  const uint64_t nominalMicroHz =
+      (uint64_t)REF_FREQ_HZ * REF_FREQ_SCALE;
+
+  const int64_t correctionLimit =
+      (int64_t)(nominalMicroHz / 20ULL); // Допуск сохранённой поправки ±5%.
+
+  int64_t correction = 0;
+  EEPROM.get(EEPROM_CORRECTION_ADDR, correction);
+
+  // Проверка диапазона также отбрасывает незаписанную/стёртую EEPROM.
+  if (correction < -correctionLimit || correction > correctionLimit) {
+    correction = 0;
+  }
+
+  gSavedCorrectionMicroHz = correction;
+
+  if (correction >= 0) {
+    gWorkingReferenceMicroHz =
+        nominalMicroHz + (uint64_t)correction;
+  } else {
+    gWorkingReferenceMicroHz =
+        nominalMicroHz - (uint64_t)(-correction);
+  }
+}
+
+static void resetCountersAfterFlashWrite() {
+  // На время записи Flash останавливаем счётчики и их IRQ:
+  // после перезапуска начинаем новые чистые измерительные базы.
+  gpio_set_irq_enabled(PIN_GPS_PPS, GPIO_IRQ_EDGE_RISE, false);
+
+  pwm_set_enabled(gInputSlice, false);
+  pwm_set_enabled(gReferenceSlice, false);
+  pwm_set_irq_enabled(gInputSlice, false);
+  pwm_set_irq_enabled(gReferenceSlice, false);
+  irq_set_enabled(PWM_IRQ_WRAP, false);
+
+  gInputWraps = 0;
+  gReferenceWraps = 0;
+
+  pwm_set_counter(gInputSlice, 0);
+  pwm_set_counter(gReferenceSlice, 0);
+  pwm_clear_irq(gInputSlice);
+  pwm_clear_irq(gReferenceSlice);
+
+  pwm_set_irq_enabled(gInputSlice, true);
+  pwm_set_irq_enabled(gReferenceSlice, true);
+  irq_set_enabled(PWM_IRQ_WRAP, true);
+  pwm_set_enabled(gInputSlice, true);
+  pwm_set_enabled(gReferenceSlice, true);
+
+  gpio_acknowledge_irq(PIN_GPS_PPS, GPIO_IRQ_EDGE_RISE);
+  gpio_set_irq_enabled(PIN_GPS_PPS, GPIO_IRQ_EDGE_RISE, true);
+
+  previousInputCount =
+      readExtendedCounter(gInputSlice, gInputWraps);
+  previousReferenceCount =
+      readExtendedCounter(gReferenceSlice, gReferenceWraps);
+
+  measurementPending = false;
+  measuring = false;
+  cntBlinkOn = false;
+  displayedFrequencyHz = 0;
+
+  lastPulseMs = millis();
+  lastDisplayMs = lastPulseMs;
+
+  // PPS-интервал, в который попала запись Flash, не используем.
+  uint32_t sequence;
+  uint64_t referenceCount;
+  readGpsPpsSnapshot(sequence, referenceCount);
+  gpsProcessedPpsSequence = sequence;
+  gpsCalibrationActive = false;
+  gpsCalibrationSeconds = 0;
+}
+
+static void gpsTrySaveCorrection(uint32_t now) {
+  if (!gpsDataValid ||
+      gpsCalibrationSeconds < GPS_SAVE_MIN_SECONDS) {
+    return;
+  }
+
+  // EEPROM RP2040 — эмуляция во Flash. Не выполнять запись
+  // во время измерения и пока на GP7 недавно были импульсы.
+  if (measuring || measurementPending ||
+      (uint32_t)(now - lastPulseMs) < GPS_SAVE_IDLE_MS) {
+    return;
+  }
+
+  if (gHasSavedCorrectionThisBoot &&
+      (uint32_t)(now - gLastSaveMs) < GPS_SAVE_INTERVAL_MS) {
+    return;
+  }
+
+  const int64_t correction =
+      getReferenceCorrectionMicroHz(gWorkingReferenceMicroHz);
+
+  if (absoluteDifferenceInt64(correction,
+                              gSavedCorrectionMicroHz) <
+      GPS_SAVE_MIN_CHANGE_UHZ) {
+    return;
+  }
+
+  EEPROM.put(EEPROM_CORRECTION_ADDR, correction);
+  EEPROM.commit();
+
+  gSavedCorrectionMicroHz = correction;
+  gHasSavedCorrectionThisBoot = true;
+  gLastSaveMs = now;
+
+  resetCountersAfterFlashWrite();
+}
+
+// ------------------------------------------------------------
+// NMEA: контрольная сумма, время UTC, дата, GGA и RMC.
+// ------------------------------------------------------------
+
+static int gpsHexValue(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  return -1;
+}
+
+static bool gpsValidUtcTime(const char *value) {
+  if (!value || strlen(value) < 6) return false;
+
+  for (uint8_t i = 0; i < 6; ++i) {
+    if (value[i] < '0' || value[i] > '9') return false;
+  }
+
+  const uint8_t hours =
+      (uint8_t)((value[0] - '0') * 10 + value[1] - '0');
+  const uint8_t minutes =
+      (uint8_t)((value[2] - '0') * 10 + value[3] - '0');
+  const uint8_t seconds =
+      (uint8_t)((value[4] - '0') * 10 + value[5] - '0');
+
+  return hours < 24 && minutes < 60 && seconds <= 60;
+}
+
+static bool gpsValidDate(const char *value) {
+  if (!value || strlen(value) < 6) return false;
+
+  for (uint8_t i = 0; i < 6; ++i) {
+    if (value[i] < '0' || value[i] > '9') return false;
+  }
+
+  const uint8_t day =
+      (uint8_t)((value[0] - '0') * 10 + value[1] - '0');
+  const uint8_t month =
+      (uint8_t)((value[2] - '0') * 10 + value[3] - '0');
+
+  return day >= 1 && day <= 31 && month >= 1 && month <= 12;
+}
+
+static bool gpsPositiveInteger(const char *value) {
+  if (!value || !*value) return false;
+
+  uint32_t number = 0;
+  while (*value) {
+    if (*value < '0' || *value > '9') return false;
+    number = number * 10UL + (uint32_t)(*value - '0');
+    ++value;
+  }
+
+  return number > 0;
+}
+
+static void gpsParseSentence(char *sentence, uint32_t now) {
+  if (!sentence || sentence[0] != '$') return;
+
+  char *star = strchr(sentence, '*');
+  if (!star || !star[1] || !star[2]) return;
+
+  const int high = gpsHexValue(star[1]);
+  const int low = gpsHexValue(star[2]);
+  if (high < 0 || low < 0) return;
+
+  uint8_t checksum = 0;
+  for (char *p = sentence + 1; p < star; ++p) {
+    checksum ^= (uint8_t)*p;
+  }
+
+  if (checksum != (uint8_t)((high << 4) | low)) return;
+
+  *star = '\0';
+
+  char *fields[20];
+  uint8_t fieldCount = 0;
+  fields[fieldCount++] = sentence;
+
+  for (char *p = sentence; *p && fieldCount < 20; ++p) {
+    if (*p == ',') {
+      *p = '\0';
+      fields[fieldCount++] = p + 1;
+    }
+  }
+
+  if (strlen(fields[0]) < 6) return;
+
+  // GP/GN и другие двухсимвольные talker ID поддерживаются одинаково.
+  const char *type = fields[0] + 3;
+
+  if (strcmp(type, "GGA") == 0 && fieldCount > 6) {
+    gpsGgaSeen = true;
+    gpsGgaLastMs = now;
+    gpsGgaValid =
+        gpsValidUtcTime(fields[1]) &&
+        gpsPositiveInteger(fields[6]);
+  } else if (strcmp(type, "RMC") == 0 && fieldCount > 9) {
+    gpsRmcSeen = true;
+    gpsRmcLastMs = now;
+    gpsRmcValid =
+        gpsValidUtcTime(fields[1]) &&
+        strcmp(fields[2], "A") == 0 &&
+        gpsValidDate(fields[9]);
+  }
+}
+
+static void gpsReadSerial(uint32_t now) {
+  while (Serial1.available() > 0) {
+    const char c = (char)Serial1.read();
+
+    if (c == '$') {
+      gpsLineLength = 0;
+      gpsLine[gpsLineLength++] = c;
+    } else if (c == '\n') {
+      if (gpsLineLength > 0) {
+        gpsLine[gpsLineLength] = '\0';
+        gpsParseSentence(gpsLine, now);
+      }
+      gpsLineLength = 0;
+    } else if (c != '\r' && gpsLineLength > 0) {
+      if (gpsLineLength < sizeof(gpsLine) - 1) {
+        gpsLine[gpsLineLength++] = c;
+      } else {
+        // Слишком длинную строку отбрасываем до следующего '$'.
+        gpsLineLength = 0;
+      }
+    }
+  }
+}
+
+static void gpsUpdateValidity(uint32_t now) {
+  gpsDataValid =
+      gpsGgaSeen && gpsRmcSeen &&
+      gpsGgaValid && gpsRmcValid &&
+      (uint32_t)(now - gpsGgaLastMs) <= GPS_VALID_TIMEOUT_MS &&
+      (uint32_t)(now - gpsRmcLastMs) <= GPS_VALID_TIMEOUT_MS;
+
+  if (!gpsDataValid) {
+    gpsCalibrationActive = false;
+    gpsCalibrationSeconds = 0;
+  }
+}
+
+// Обрабатываем каждый принятый фронт 1PPS.
+// Первый фронт — только начальная метка; оценка появляется
+// после первого полного секундного интервала и уточняется далее.
+static void gpsProcessPps() {
+  uint32_t sequence;
+  uint64_t referenceCount;
+  readGpsPpsSnapshot(sequence, referenceCount);
+
+  if (sequence == gpsProcessedPpsSequence) return;
+
+  const uint32_t sequenceGap =
+      sequence - gpsProcessedPpsSequence;
+  gpsProcessedPpsSequence = sequence;
+
+  if (!gpsDataValid) {
+    gpsCalibrationActive = false;
+    gpsCalibrationSeconds = 0;
+    return;
+  }
+
+  if (!gpsCalibrationActive || sequenceGap != 1) {
+    gpsCalibrationActive = true;
+    gpsCalibrationStartReference = referenceCount;
+    gpsCalibrationLastReference = referenceCount;
+    gpsCalibrationStartSequence = sequence;
+    gpsCalibrationSeconds = 0;
+    return;
+  }
+
+  const uint64_t intervalTicks =
+      referenceCount - gpsCalibrationLastReference;
+
+  const uint64_t nominalTicks = (uint64_t)REF_FREQ_HZ;
+  const uint64_t minimumTicks = nominalTicks - nominalTicks / 20ULL;
+  const uint64_t maximumTicks = nominalTicks + nominalTicks / 20ULL;
+
+  // Защита от ложного фронта/потери импульса. При нарушении
+  // интервала начинаем новую базу, не включая плохой интервал.
+  if (intervalTicks < minimumTicks ||
+      intervalTicks > maximumTicks) {
+    gpsCalibrationStartReference = referenceCount;
+    gpsCalibrationLastReference = referenceCount;
+    gpsCalibrationStartSequence = sequence;
+    gpsCalibrationSeconds = 0;
+    return;
+  }
+
+  gpsCalibrationLastReference = referenceCount;
+
+  const uint32_t elapsedSeconds =
+      sequence - gpsCalibrationStartSequence;
+  const uint64_t totalTicks =
+      referenceCount - gpsCalibrationStartReference;
+
+  if (elapsedSeconds > 0) {
+    gWorkingReferenceMicroHz =
+        calculateReferenceMicroHz(totalTicks, elapsedSeconds);
+    gpsCalibrationSeconds = elapsedSeconds;
+  }
+}
+
 // ============================================================
 // SETUP
 // ============================================================
 
 void setup() {
-  pinMode(PIN_REF_READY, INPUT_PULLDOWN);
+  // Считываем последнюю GPS-поправку относительно REF_FREQ_HZ.
+  EEPROM.begin(EEPROM_SIZE);
+  applySavedReferenceCorrection();
 
   oledBegin();
   initFrequencyCounters();
+
+  // GPS UART0: GP28 TX -> GPS RX, GPS TX -> GP29 RX.
+  Serial1.setTX(PIN_GPS_UART_TX);
+  Serial1.setRX(PIN_GPS_UART_RX);
+  Serial1.setFIFOSize(128);
+  Serial1.begin(GPS_BAUD);
+
+  pinMode(PIN_GPS_PPS, INPUT);
+  attachInterrupt(digitalPinToInterrupt(PIN_GPS_PPS),
+                  gpsPpsISR, RISING);
 
   previousInputCount =
       readExtendedCounter(gInputSlice, gInputWraps);
@@ -544,8 +982,12 @@ void setup() {
   const uint32_t now = millis();
   lastPulseMs = now;
   lastDisplayMs = now;
+  lastCntBlinkMs = now;
 
-  oledShowFrequency(0, false, digitalRead(PIN_REF_READY) == HIGH);
+  readGpsPpsSnapshot(gpsProcessedPpsSequence,
+                     gGpsPpsReferenceCount);
+
+  oledShowFrequency(0, false, false, gWorkingReferenceMicroHz);
 }
 
 // ============================================================
@@ -553,23 +995,24 @@ void setup() {
 // ============================================================
 
 void loop() {
-  // Считываем оба аппаратных счётчика. Сам подсчёт фронтов
-  // идёт независимо от выполнения loop() и передачи OLED.
+  const uint32_t now = millis();
+
+  // NMEA разбирается в основном цикле, без String и динамической памяти.
+  gpsReadSerial(now);
+  gpsUpdateValidity(now);
+
+  // Аппаратные PWM-счётчики продолжают считать независимо от loop().
   const uint64_t inputNow =
       readExtendedCounter(gInputSlice, gInputWraps);
 
   const uint64_t referenceNow =
       readExtendedCounter(gReferenceSlice, gReferenceWraps);
 
-  const uint32_t now = millis();
-
   // Обнаружили новые импульсы на входе B.
   if (inputNow != previousInputCount) {
     lastPulseMs = now;
 
     // Первое обнаружение сигнала запускает подготовительное окно.
-    // Его данные не попадут в накопление: при подключении проводом
-    // первый интервал может содержать неполный или нестабильный сигнал.
     if (!measuring && !measurementPending) {
       measurementPending = true;
       measurementPendingReference = referenceNow;
@@ -602,8 +1045,10 @@ void loop() {
     cntBlinkOn = false;
   }
 
+  // GPS-калибровка выполняется по фронтам 1PPS.
+  gpsProcessPps();
+
   // Первое окно после обнаружения сигнала полностью отбрасываем.
-  // По его окончании фиксируем общую начальную точку GP7 и GP9.
   if (measurementPending &&
       referenceNow - measurementPendingReference >= GATE_REF_COUNTS) {
     measurementStartInput = inputNow;
@@ -613,8 +1058,7 @@ void loop() {
     measuring = true;
   }
 
-  // После подготовительного окна база продолжает накапливаться,
-  // а результат пересчитывается каждые GATE_REF_COUNTS импульсов опоры.
+  // Накопительное измерение с текущей GPS-коррекцией опоры.
   if (measuring) {
     if (referenceNow - lastUpdateReference >= GATE_REF_COUNTS) {
       const uint64_t deltaInput =
@@ -628,11 +1072,11 @@ void loop() {
             deltaInput * (uint64_t)PRESCALER_K;
 
         uint64_t resultHz =
-            multiplyDivideRound(correctedInput,
-                                (uint32_t)REF_FREQ_HZ,
-                                deltaReference);
+            multiplyDivideRoundScaled(correctedInput,
+                                      gWorkingReferenceMicroHz,
+                                      deltaReference,
+                                      REF_FREQ_SCALE);
 
-        // На экране предусмотрено девять разрядов.
         if (resultHz > 999999999ULL) {
           resultHz = 999999999ULL;
         }
@@ -646,15 +1090,16 @@ void loop() {
     }
   }
 
-  // Перерисовка OLED раз в DISPLAY_INTERVAL_MS.
+  // Сохраняем поправку только после 120 секунд непрерывной GPS-калибровки,
+  // при отсутствии сигнала на входе B; запись не чаще одного раза в час.
+  gpsTrySaveCorrection(now);
+
   if ((uint32_t)(now - lastDisplayMs) >= DISPLAY_INTERVAL_MS) {
     lastDisplayMs += DISPLAY_INTERVAL_MS;
 
-    const bool referenceReady =
-        (digitalRead(PIN_REF_READY) == HIGH);
-
     oledShowFrequency(displayedFrequencyHz,
                       cntBlinkOn,
-                      referenceReady);
+                      gpsDataValid,
+                      gWorkingReferenceMicroHz);
   }
 }
