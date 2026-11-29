@@ -356,7 +356,8 @@ static const uint8_t digitFont[10][5] = {
 };
 
 static const uint8_t glyphH[5] = {0x7F, 0x08, 0x08, 0x08, 0x7F};
-static const uint8_t glyphZ[5] = {0x41, 0x61, 0x51, 0x49, 0x46};
+// Z: верхняя и нижняя перекладины прямые, диагональ без скругления.
+static const uint8_t glyphZ[5] = {0x61, 0x51, 0x49, 0x45, 0x43};
 static const uint8_t glyphC[5] = {0x3E, 0x41, 0x41, 0x41, 0x22};
 static const uint8_t glyphN[5] = {0x7F, 0x04, 0x08, 0x10, 0x7F};
 static const uint8_t glyphT[5] = {0x01, 0x01, 0x7F, 0x01, 0x01};
@@ -528,9 +529,9 @@ static void oledShowFrequency(uint32_t frequencyHz,
   oledClear();
 
 #if OLED_HEIGHT == 32
-  const int frequencyY = 1;
+  const int frequencyY = 0;
   const int statusY = 16;
-  const int referenceY = 24;
+  const int referenceY = 25;
 #else
   const int frequencyY = 5;
   const int statusY = 34;
