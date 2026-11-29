@@ -496,6 +496,31 @@ static void oledDrawText(const char *text, int x, int y,
   }
 }
 
+static void oledFlush() {
+  const uint8_t addressCommands[] = {
+    0x21, 0x00, 0x7F, // Column address 0..127
+    0x22, 0x00, (OLED_HEIGHT / 8) - 1 // Page address
+  };
+
+  oledCommandList(addressCommands, sizeof(addressCommands));
+
+  // 31 байт данных + управляющий байт помещаются даже
+  // в стандартный 32-байтовый буфер Wire.
+  for (size_t offset = 0; offset < sizeof(oledBuffer); offset += 31) {
+    const size_t remaining = sizeof(oledBuffer) - offset;
+    const size_t chunk = (remaining > 31) ? 31 : remaining;
+
+    OLED_WIRE.beginTransmission(OLED_I2C_ADDRESS);
+    OLED_WIRE.write(0x40);
+
+    for (size_t i = 0; i < chunk; ++i) {
+      OLED_WIRE.write(oledBuffer[offset + i]);
+    }
+
+    OLED_WIRE.endTransmission();
+  }
+}
+
 static void oledShowFrequency(uint32_t frequencyHz,
                               bool countActive,
                               bool gpsValid,
