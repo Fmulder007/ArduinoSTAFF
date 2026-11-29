@@ -117,6 +117,7 @@
 
 // GPS NEO-6M: TIMEPULSE 1PPS и UART0.
 #define PIN_GPS_PPS        26
+#define PIN_GPS_UART_TX    28
 #define PIN_GPS_UART_RX    29
 
 // Период обновления индикации и тайм-аут пропадания импульсов.
@@ -994,9 +995,9 @@ void setup() {
   oledBegin();
   initFrequencyCounters();
 
-  // GPS UART0 работает только на приём: GPS TX -> GP29.
-  // Передающий вывод UART отключён, GP28 остаётся свободным.
-  Serial1.setTX(-1);
+  // GPS UART0: GP28 TX -> GPS RX, GPS TX -> GP29 RX.
+  // Доступны приём NMEA и передача команд настройки GPS.
+  Serial1.setTX(PIN_GPS_UART_TX);
   Serial1.setRX(PIN_GPS_UART_RX);
   Serial1.setFIFOSize(128);
   Serial1.begin(GPS_BAUD);
