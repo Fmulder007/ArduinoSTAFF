@@ -64,7 +64,7 @@
 
 // Масштаб рабочей частоты опоры: 1 единица = 1 микроГц.
 #define REF_FREQ_SCALE           1000000ULL
-#define EEPROM_SIZE              64
+#define EEPROM_SIZE              256
 #define EEPROM_CORRECTION_ADDR   0
 
 // Окно счёта в импульсах опоры: REF_FREQ_HZ * GATE_MS / 1000.
@@ -646,7 +646,8 @@ static void applySavedReferenceCorrection() {
   EEPROM.get(EEPROM_CORRECTION_ADDR, correction);
 
   // Проверка диапазона также отбрасывает незаписанную/стёртую EEPROM.
-  if (correction < -correctionLimit || correction > correctionLimit) {
+  if (correction == -1 ||
+      correction < -correctionLimit || correction > correctionLimit) {
     correction = 0;
   }
 
