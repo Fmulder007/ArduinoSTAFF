@@ -13,10 +13,11 @@
     - Вход B: аппаратный счётчик фронтов PWM после внешнего прескалера.
     - Опора: отдельный аппаратный счётчик фронтов PWM от TCXO.
     - Частота = delta_B * PRESCALER_K * REF_FREQ_HZ / delta_REF.
-    - Измерение накопительное: пока сигнал не пропадает, база копится,
-      а показания обновляются на границах опорного окна — каждые
-      GATE_REF_COUNTS периодов TCXO. С каждым обновлением точность
-      растёт (±1 импульс опоры и ±1 импульс входа на всю базу).
+    - После первого обнаружения сигнала одно опорное окно
+      GATE_REF_COUNTS отбрасывается как подготовительное.
+    - Затем фиксируются начальные показания GP7 и GP9 и начинается
+      накопительное измерение. Показания обновляются на границах
+      следующих опорных окон.
     - Обнуление измерительной базы происходит только после
       пропадания входных импульсов.
 
@@ -516,6 +517,9 @@ static uint64_t lastUpdateReference = 0;
 static uint32_t lastPulseMs = 0;
 static uint32_t lastDisplayMs = 0;
 
+static bool measurementPending = false;
+static uint64_t measurementPendingReference = 0;
+
 static bool measuring = false;
 static bool cntBlinkOn = false;
 static uint32_t lastCntBlinkMs = 0;
@@ -563,15 +567,12 @@ void loop() {
   if (inputNow != previousInputCount) {
     lastPulseMs = now;
 
-    // Начало нового измерения — используем текущие снимки
-    // обоих аппаратных счётчиков. Предыдущие снимки могли быть
-    // сделаны до появления сигнала, например перед обновлением OLED.
-    // Это исключает опорное время, в течение которого GP7 ещё молчал.
-    if (!measuring) {
-      measurementStartInput = inputNow;
-      measurementStartReference = referenceNow;
-      lastUpdateReference = referenceNow;
-      measuring = true;
+    // Первое обнаружение сигнала запускает подготовительное окно.
+    // Его данные не попадут в накопление: при подключении проводом
+    // первый интервал может содержать неполный или нестабильный сигнал.
+    if (!measuring && !measurementPending) {
+      measurementPending = true;
+      measurementPendingReference = referenceNow;
       cntBlinkOn = true;
       lastCntBlinkMs = now;
       displayedFrequencyHz = 0;
@@ -581,17 +582,18 @@ void loop() {
   previousInputCount = inputNow;
   previousReferenceCount = referenceNow;
 
-  // Сигнал пропал — измерение завершено, база обнуляется.
-  if (measuring &&
+  // Сигнал пропал — отменяем подготовку или завершаем измерение.
+  if ((measuring || measurementPending) &&
       (uint32_t)(now - lastPulseMs) >= SIGNAL_TIMEOUT_MS) {
     measuring = false;
+    measurementPending = false;
     cntBlinkOn = false;
     displayedFrequencyHz = 0;
   }
 
-  // CNT мигает только во время активного измерения.
+  // CNT мигает во время подготовительного окна и измерения.
   // Полный цикл (включено + выключено) занимает 500 мс.
-  if (measuring) {
+  if (measuring || measurementPending) {
     while ((uint32_t)(now - lastCntBlinkMs) >= CNT_BLINK_INTERVAL_MS) {
       lastCntBlinkMs += CNT_BLINK_INTERVAL_MS;
       cntBlinkOn = !cntBlinkOn;
@@ -600,10 +602,19 @@ void loop() {
     cntBlinkOn = false;
   }
 
-  // Показания обновляются на границах опорного окна:
-  // каждые GATE_REF_COUNTS периодов опоры. Само измерение
-  // при этом НЕ закрывается — база копится, пока идёт сигнал,
-  // и точность показаний растёт со временем измерения.
+  // Первое окно после обнаружения сигнала полностью отбрасываем.
+  // По его окончании фиксируем общую начальную точку GP7 и GP9.
+  if (measurementPending &&
+      referenceNow - measurementPendingReference >= GATE_REF_COUNTS) {
+    measurementStartInput = inputNow;
+    measurementStartReference = referenceNow;
+    lastUpdateReference = referenceNow;
+    measurementPending = false;
+    measuring = true;
+  }
+
+  // После подготовительного окна база продолжает накапливаться,
+  // а результат пересчитывается каждые GATE_REF_COUNTS импульсов опоры.
   if (measuring) {
     if (referenceNow - lastUpdateReference >= GATE_REF_COUNTS) {
       const uint64_t deltaInput =
