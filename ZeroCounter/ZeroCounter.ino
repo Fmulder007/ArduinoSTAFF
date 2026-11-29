@@ -649,7 +649,7 @@ static uint32_t gpsLastPollMs = 0;
 
 // Запрос UBX-MON-VER (проверка присутствия без ожидания спутников).
 static const uint8_t gpsVersionPollPacket[8] = {
-  0xB5, 0x62, 0x0A, 0x04, 0x00, 0x00, 0x0E, 0x18
+  0xB5, 0x62, 0x0A, 0x04, 0x00, 0x00, 0x0E, 0x34
 };
 static uint8_t gpsPollTxIndex = 0;
 static bool gpsPollTxActive = false;
