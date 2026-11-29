@@ -596,21 +596,22 @@ static void oledShowFrequency(uint32_t frequencyHz,
   const uint8_t groupCount = (digitCount - 1) / 3;
   const int textWidth =
       (int)(6 * (digitCount + 6) - 1 + groupCount * 2 + 2);
-  int x = (128 - textWidth) / 2;
+  int referenceX = (128 - textWidth) / 2;
 
   // Целая часть с разделением троек разрядов.
   for (int i = (int)digitCount - 1; i >= 0; --i) {
     if (i < (int)digitCount - 1 && ((i + 1) % 3) == 0) {
-      x += 2;
+      referenceX += 2;
     }
 
-    oledDrawDigit((uint8_t)(reversed[i] - '0'), x, referenceY, 1);
-    x += 6;
+    oledDrawDigit((uint8_t)(reversed[i] - '0'),
+                  referenceX, referenceY, 1);
+    referenceX += 6;
   }
 
   // Десятичная точка в нижней части строки.
-  oledFillRect(x - 1, referenceY + 5, 2, 2);
-  x += 2;
+  oledFillRect(referenceX - 1, referenceY + 5, 2, 2);
+  referenceX += 2;
 
   // Ровно шесть цифр дробной части, включая ведущие нули.
   uint32_t fractionalDivisor = 100000UL;
@@ -620,8 +621,8 @@ static void oledShowFrequency(uint32_t frequencyHz,
         (uint8_t)(referenceFraction / fractionalDivisor);
 
     referenceFraction %= fractionalDivisor;
-    oledDrawDigit(digit, x, referenceY, 1);
-    x += 6;
+    oledDrawDigit(digit, referenceX, referenceY, 1);
+    referenceX += 6;
     fractionalDivisor /= 10UL;
   }
   oledFlush();
