@@ -1,12 +1,15 @@
 /*
   ZeroCounter — частотомер для Waveshare RP2040-Zero
-  Версия 0.3.2 — диагностическая копия
+  Версия 0.3.3 — диагностическая копия
 
   Диагностика:
-    - измерительный алгоритм и GPS-коррекция оставлены без изменений;
-    - EEPROM сохраняется по тем же условиям, что и в штатной прошивке;
-    - штатный сброс счётчиков после Flash-записи сохранён;
-    - USB Serial выводит данные PPS и отмечает реальные сохранения.
+    - после EEPROM.commit() аппаратные PWM-счётчики не останавливаются
+      и не обнуляются;
+    - программные базы переполнений синхронизируются на новой отметке;
+    - после Flash измерение входа B начинается с нового окна;
+    - GPS-коррекция ждёт 10 последовательных PPS перед возобновлением;
+    - запись EEPROM разрешена и при активном входе B для проверки обоих каналов;
+    - USB Serial выводит данные обоих счётчиков и отмечает запись Flash.
 
   В версии 0.3.2 добавлено:
     - синхронное мигание CNT и SAT от общей фазы.
@@ -79,7 +82,7 @@
 #define GPS_SAVE_MIN_SECONDS     120UL
 #define GPS_SAVE_INTERVAL_MS     3600000UL
 #define GPS_SAVE_MIN_CHANGE_UHZ  100000ULL
-#define GPS_SAVE_IDLE_MS         1000UL
+#define GPS_POST_FLASH_DISCARD_PPS 10U
 
 // Масштаб рабочей частоты опоры: 1 единица = 1 микроГц.
 #define REF_FREQ_SCALE           1000000ULL
@@ -161,6 +164,8 @@ static volatile uint64_t gInputWraps = 0;
 static volatile uint64_t gReferenceWraps = 0;
 
 // Диагностические счётчики не участвуют в измерительной арифметике.
+static volatile uint32_t gDiagInputWrapIsrCount = 0;
+static volatile uint32_t gDiagInputWrapRecoveredCount = 0;
 static volatile uint32_t gDiagReferenceWrapIsrCount = 0;
 static volatile uint32_t gDiagReferenceWrapRecoveredCount = 0;
 
@@ -170,6 +175,7 @@ static void pwmWrapISR() {
   if (status & (1u << gInputSlice)) {
     pwm_clear_irq(gInputSlice);
     ++gInputWraps;
+    ++gDiagInputWrapIsrCount;
   }
 
   if (status & (1u << gReferenceSlice)) {
@@ -232,6 +238,8 @@ static uint64_t readExtendedCounter(uint slice,
     wrapCounter = wraps;
     if (slice == gReferenceSlice) {
       ++gDiagReferenceWrapRecoveredCount;
+    } else if (slice == gInputSlice) {
+      ++gDiagInputWrapRecoveredCount;
     }
     pwm_clear_irq(slice);
   }
@@ -241,34 +249,51 @@ static uint64_t readExtendedCounter(uint slice,
   return (wraps << 16) | after;
 }
 
-// Захват TCXO и независимой временной метки RP2040 на фронте GPS 1PPS.
+// Захват обоих счётчиков и временной метки RP2040 на фронте GPS 1PPS.
 static volatile uint64_t gGpsPpsReferenceCount = 0;
+static volatile uint64_t gGpsPpsInputCount = 0;
 static volatile uint32_t gGpsPpsMicros = 0;
 static volatile uint32_t gGpsPpsSequence = 0;
-static volatile uint32_t gGpsPpsWrapIsrSnapshot = 0;
-static volatile uint32_t gGpsPpsWrapRecoveredSnapshot = 0;
+static volatile uint32_t gGpsPpsReferenceWrapIsrSnapshot = 0;
+static volatile uint32_t gGpsPpsReferenceWrapRecoveredSnapshot = 0;
+static volatile uint32_t gGpsPpsInputWrapIsrSnapshot = 0;
+static volatile uint32_t gGpsPpsInputWrapRecoveredSnapshot = 0;
 
 static void gpsPpsISR() {
   gGpsPpsReferenceCount =
       readExtendedCounter(gReferenceSlice, gReferenceWraps);
   // Только диагностическая метка. В расчёт частоты не подставляется.
   gGpsPpsMicros = time_us_32();
-  gGpsPpsWrapIsrSnapshot = gDiagReferenceWrapIsrCount;
-  gGpsPpsWrapRecoveredSnapshot = gDiagReferenceWrapRecoveredCount;
+  gGpsPpsInputCount =
+      readExtendedCounter(gInputSlice, gInputWraps);
+
+  gGpsPpsReferenceWrapIsrSnapshot = gDiagReferenceWrapIsrCount;
+  gGpsPpsReferenceWrapRecoveredSnapshot =
+      gDiagReferenceWrapRecoveredCount;
+  gGpsPpsInputWrapIsrSnapshot = gDiagInputWrapIsrCount;
+  gGpsPpsInputWrapRecoveredSnapshot =
+      gDiagInputWrapRecoveredCount;
   ++gGpsPpsSequence;
 }
 
 static void readGpsPpsSnapshot(uint32_t &sequence,
-                              uint64_t &referenceCount,
-                              uint32_t &ppsMicros,
-                              uint32_t &wrapIsrCount,
-                              uint32_t &wrapRecoveredCount) {
+                               uint64_t &referenceCount,
+                               uint32_t &ppsMicros,
+                               uint32_t &referenceWrapIsrCount,
+                               uint32_t &referenceWrapRecoveredCount,
+                               uint64_t &inputCount,
+                               uint32_t &inputWrapIsrCount,
+                               uint32_t &inputWrapRecoveredCount) {
   const uint32_t irqState = save_and_disable_interrupts();
   sequence = gGpsPpsSequence;
   referenceCount = gGpsPpsReferenceCount;
   ppsMicros = gGpsPpsMicros;
-  wrapIsrCount = gGpsPpsWrapIsrSnapshot;
-  wrapRecoveredCount = gGpsPpsWrapRecoveredSnapshot;
+  referenceWrapIsrCount = gGpsPpsReferenceWrapIsrSnapshot;
+  referenceWrapRecoveredCount =
+      gGpsPpsReferenceWrapRecoveredSnapshot;
+  inputCount = gGpsPpsInputCount;
+  inputWrapIsrCount = gGpsPpsInputWrapIsrSnapshot;
+  inputWrapRecoveredCount = gGpsPpsInputWrapRecoveredSnapshot;
   restore_interrupts(irqState);
 }
 
@@ -740,16 +765,21 @@ static uint64_t gpsCalibrationStartReference = 0;
 static uint64_t gpsCalibrationLastReference = 0;
 static uint32_t gpsCalibrationStartSequence = 0;
 static uint32_t gpsCalibrationSeconds = 0;
+static uint8_t gGpsPpsDiscardRemaining = 0;
 
 // Диагностические данные. Они только читают снимки счётчиков и не
 // участвуют в расчёте gWorkingReferenceMicroHz.
 static bool gDiagPpsBaselineReady = false;
 static uint32_t gDiagLastPpsSequence = 0;
 static uint64_t gDiagLastPpsReference = 0;
+static uint64_t gDiagLastPpsInput = 0;
 static uint32_t gDiagLastPpsMicros = 0;
-static uint32_t gDiagLastWrapIsrCount = 0;
-static uint32_t gDiagLastWrapRecoveredCount = 0;
-static uint32_t gDiagLastWrapTotal = 0;
+static uint32_t gDiagLastReferenceWrapIsrCount = 0;
+static uint32_t gDiagLastReferenceWrapRecoveredCount = 0;
+static uint32_t gDiagLastReferenceWrapTotal = 0;
+static uint32_t gDiagLastInputWrapIsrCount = 0;
+static uint32_t gDiagLastInputWrapRecoveredCount = 0;
+static uint32_t gDiagLastInputWrapTotal = 0;
 static uint32_t gDiagLastLoopMs = 0;
 static uint32_t gDiagMaxLoopGapMs = 0;
 
@@ -830,10 +860,13 @@ static void diagTrackLoop(uint32_t now) {
 }
 
 static void diagLogPpsSnapshot(uint32_t sequence,
-                                  uint64_t referenceCount,
-                                  uint32_t ppsMicros,
-                                  uint32_t wrapIsrCount,
-                                  uint32_t wrapRecoveredCount) {
+                               uint64_t referenceCount,
+                               uint32_t ppsMicros,
+                               uint32_t referenceWrapIsrCount,
+                               uint32_t referenceWrapRecoveredCount,
+                               uint64_t inputCount,
+                               uint32_t inputWrapIsrCount,
+                               uint32_t inputWrapRecoveredCount) {
   if (gDiagPpsBaselineReady && sequence == gDiagLastPpsSequence) {
     return;
   }
@@ -842,14 +875,21 @@ static void diagLogPpsSnapshot(uint32_t sequence,
     gDiagPpsBaselineReady = true;
     gDiagLastPpsSequence = sequence;
     gDiagLastPpsReference = referenceCount;
+    gDiagLastPpsInput = inputCount;
     gDiagLastPpsMicros = ppsMicros;
-    gDiagLastWrapIsrCount = wrapIsrCount;
-    gDiagLastWrapRecoveredCount = wrapRecoveredCount;
-    gDiagLastWrapTotal = (uint32_t)(referenceCount >> 16);
+    gDiagLastReferenceWrapIsrCount = referenceWrapIsrCount;
+    gDiagLastReferenceWrapRecoveredCount = referenceWrapRecoveredCount;
+    gDiagLastReferenceWrapTotal = (uint32_t)(referenceCount >> 16);
+    gDiagLastInputWrapIsrCount = inputWrapIsrCount;
+    gDiagLastInputWrapRecoveredCount = inputWrapRecoveredCount;
+    gDiagLastInputWrapTotal = (uint32_t)(inputCount >> 16);
 
-    char line[32];
+    char line[64];
     const int length = snprintf(
-        line, sizeof(line), "B,%lu\n", (unsigned long)sequence);
+        line, sizeof(line), "B,%lu,%lu,%lu\n",
+        (unsigned long)sequence,
+        (unsigned long)inputCount,
+        (unsigned long)referenceCount);
     if (length > 0 && length < (int)sizeof(line)) {
       diagWriteLine(line);
     }
@@ -873,20 +913,37 @@ static void diagLogPpsSnapshot(uint32_t sequence,
     errorTicks = (int32_t)error64;
   }
 
+  const uint64_t deltaInputTicks = inputCount - gDiagLastPpsInput;
   const uint32_t deltaTicks32 =
       (deltaTicks > 0xFFFFFFFFULL) ? 0xFFFFFFFFUL : (uint32_t)deltaTicks;
-  const uint32_t wrapTotal = (uint32_t)(referenceCount >> 16);
-  const uint32_t wrapDelta = wrapTotal - gDiagLastWrapTotal;
-  const uint32_t wrapIsrDelta = wrapIsrCount - gDiagLastWrapIsrCount;
-  const uint32_t wrapRecoveredDelta =
-      wrapRecoveredCount - gDiagLastWrapRecoveredCount;
+  const uint32_t deltaInputTicks32 =
+      (deltaInputTicks > 0xFFFFFFFFULL) ? 0xFFFFFFFFUL :
+                                          (uint32_t)deltaInputTicks;
 
-  // Одна короткая строка на PPS — помещается в небольшой USB CDC буфер.
-  // P,seq,gap,dt_us,delta_ticks,error_ticks,cal_s,gps_valid,
-  //   wrap_delta,wrap_isr,wrap_recovered,max_loop_ms
-  char line[96];
+  const uint32_t referenceWrapTotal =
+      (uint32_t)(referenceCount >> 16);
+  const uint32_t referenceWrapDelta =
+      referenceWrapTotal - gDiagLastReferenceWrapTotal;
+  const uint32_t referenceWrapIsrDelta =
+      referenceWrapIsrCount - gDiagLastReferenceWrapIsrCount;
+  const uint32_t referenceWrapRecoveredDelta =
+      referenceWrapRecoveredCount - gDiagLastReferenceWrapRecoveredCount;
+
+  const uint32_t inputWrapTotal = (uint32_t)(inputCount >> 16);
+  const uint32_t inputWrapDelta =
+      inputWrapTotal - gDiagLastInputWrapTotal;
+  const uint32_t inputWrapIsrDelta =
+      inputWrapIsrCount - gDiagLastInputWrapIsrCount;
+  const uint32_t inputWrapRecoveredDelta =
+      inputWrapRecoveredCount - gDiagLastInputWrapRecoveredCount;
+
+  // P,seq,gap,dt_us,delta_ref_ticks,error_ref_ticks,cal_s,gps_valid,
+  // ref_wrap_delta,ref_wrap_isr,ref_wrap_recovered,delta_input_ticks,
+  // input_wrap_delta,input_wrap_isr,input_wrap_recovered,max_loop_ms
+  char line[160];
   const int length = snprintf(
-      line, sizeof(line), "P,%lu,%lu,%lu,%lu,%ld,%lu,%u,%lu,%lu,%lu,%lu\n",
+      line, sizeof(line),
+      "P,%lu,%lu,%lu,%lu,%ld,%lu,%u,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
       (unsigned long)sequence,
       (unsigned long)sequenceGap,
       (unsigned long)deltaMicros,
@@ -894,9 +951,13 @@ static void diagLogPpsSnapshot(uint32_t sequence,
       (long)errorTicks,
       (unsigned long)gpsCalibrationSeconds,
       gpsDataValid ? 1u : 0u,
-      (unsigned long)wrapDelta,
-      (unsigned long)wrapIsrDelta,
-      (unsigned long)wrapRecoveredDelta,
+      (unsigned long)referenceWrapDelta,
+      (unsigned long)referenceWrapIsrDelta,
+      (unsigned long)referenceWrapRecoveredDelta,
+      (unsigned long)deltaInputTicks32,
+      (unsigned long)inputWrapDelta,
+      (unsigned long)inputWrapIsrDelta,
+      (unsigned long)inputWrapRecoveredDelta,
       (unsigned long)gDiagMaxLoopGapMs);
 
   if (length > 0 && length < (int)sizeof(line)) {
@@ -905,10 +966,14 @@ static void diagLogPpsSnapshot(uint32_t sequence,
 
   gDiagLastPpsSequence = sequence;
   gDiagLastPpsReference = referenceCount;
+  gDiagLastPpsInput = inputCount;
   gDiagLastPpsMicros = ppsMicros;
-  gDiagLastWrapIsrCount = wrapIsrCount;
-  gDiagLastWrapRecoveredCount = wrapRecoveredCount;
-  gDiagLastWrapTotal = wrapTotal;
+  gDiagLastReferenceWrapIsrCount = referenceWrapIsrCount;
+  gDiagLastReferenceWrapRecoveredCount = referenceWrapRecoveredCount;
+  gDiagLastReferenceWrapTotal = referenceWrapTotal;
+  gDiagLastInputWrapIsrCount = inputWrapIsrCount;
+  gDiagLastInputWrapRecoveredCount = inputWrapRecoveredCount;
+  gDiagLastInputWrapTotal = inputWrapTotal;
   gDiagMaxLoopGapMs = 0;
 }
 // ------------------------------------------------------------
@@ -958,68 +1023,65 @@ static void applySavedReferenceCorrection() {
   }
 }
 
-static void resetCountersAfterFlashWrite() {
-  // На время записи Flash останавливаем счётчики и их IRQ:
-  // после перезапуска начинаем новые чистые измерительные базы.
-  gpio_set_irq_enabled(PIN_GPS_PPS, GPIO_IRQ_EDGE_RISE, false);
-
-  pwm_set_enabled(gInputSlice, false);
-  pwm_set_enabled(gReferenceSlice, false);
-  pwm_set_irq_enabled(gInputSlice, false);
-  pwm_set_irq_enabled(gReferenceSlice, false);
-  irq_set_enabled(PWM_IRQ_WRAP, false);
+static void rebaseCountersAfterFlashWrite(uint32_t now,
+                                          uint64_t &inputBase,
+                                          uint64_t &referenceBase,
+                                          uint32_t &ppsSequence) {
+  // Аппаратные PWM-счётчики не останавливаем и не обнуляем.
+  // Сбрасываем только программные базы: переполнения, потерянные
+  // во время Flash, остаются до новой точки измерения.
+  const uint32_t irqState = save_and_disable_interrupts();
 
   gInputWraps = 0;
   gReferenceWraps = 0;
-
-  pwm_set_counter(gInputSlice, 0);
-  pwm_set_counter(gReferenceSlice, 0);
   pwm_clear_irq(gInputSlice);
   pwm_clear_irq(gReferenceSlice);
 
-  pwm_set_irq_enabled(gInputSlice, true);
-  pwm_set_irq_enabled(gReferenceSlice, true);
-  irq_set_enabled(PWM_IRQ_WRAP, true);
-  pwm_set_enabled(gInputSlice, true);
-  pwm_set_enabled(gReferenceSlice, true);
+  // Если новое переполнение случилось уже после очистки флагов,
+  // readExtendedCounter учтёт его в новой базе.
+  inputBase = readExtendedCounter(gInputSlice, gInputWraps);
+  referenceBase = readExtendedCounter(gReferenceSlice, gReferenceWraps);
 
-  gpio_acknowledge_irq(PIN_GPS_PPS, GPIO_IRQ_EDGE_RISE);
-  gpio_set_irq_enabled(PIN_GPS_PPS, GPIO_IRQ_EDGE_RISE, true);
+  previousInputCount = inputBase;
+  previousReferenceCount = referenceBase;
 
-  previousInputCount =
-      readExtendedCounter(gInputSlice, gInputWraps);
-  previousReferenceCount =
-      readExtendedCounter(gReferenceSlice, gReferenceWraps);
-
+  // Текущий результат измерения через Flash-интервал не переносим.
+  // Следующее измерение B начнётся с новой отметки, без остановки PWM.
   measurementPending = false;
   measuring = false;
   displayedFrequencyHz = 0;
+  lastPulseMs = now;
 
-  lastPulseMs = millis();
-  lastDisplayMs = lastPulseMs;
-
-  // PPS-интервал, в который попала запись Flash, не используем.
-  uint32_t sequence;
-  uint64_t referenceCount;
-  uint32_t ppsMicros;
-  uint32_t wrapIsrCount;
-  uint32_t wrapRecoveredCount;
-  readGpsPpsSnapshot(sequence, referenceCount, ppsMicros,
-                     wrapIsrCount, wrapRecoveredCount);
-  gpsProcessedPpsSequence = sequence;
-
-  // Аппаратные счётчики только что сброшены штатной процедурой.
-  // Обновляем диагностическую базу, чтобы не вычитать новое значение
-  // из снимка, сделанного до намеренного обнуления.
-  gDiagPpsBaselineReady = true;
-  gDiagLastPpsSequence = sequence;
-  gDiagLastPpsReference = referenceCount;
-  gDiagLastPpsMicros = ppsMicros;
-  gDiagLastWrapIsrCount = wrapIsrCount;
-  gDiagLastWrapRecoveredCount = wrapRecoveredCount;
-  gDiagLastWrapTotal = (uint32_t)(referenceCount >> 16);
+  // PPS-события около Flash не используем. После записи ждём
+  // десять последовательных секундных фронтов перед калибровкой.
+  gpsProcessedPpsSequence = gGpsPpsSequence;
+  ppsSequence = gGpsPpsSequence;
   gpsCalibrationActive = false;
   gpsCalibrationSeconds = 0;
+  gGpsPpsDiscardRemaining = GPS_POST_FLASH_DISCARD_PPS;
+
+  // Диагностический PPS-базис будет установлен на первом новом фронте.
+  gDiagPpsBaselineReady = false;
+
+  restore_interrupts(irqState);
+}
+
+static void diagLogCounterRebase(uint32_t now,
+                                 uint64_t inputBase,
+                                 uint64_t referenceBase,
+                                 uint32_t ppsSequence) {
+  char line[96];
+  const int length = snprintf(
+      line, sizeof(line), "C,%lu,%lu,%lu,%lu,%u\n",
+      (unsigned long)now,
+      (unsigned long)inputBase,
+      (unsigned long)referenceBase,
+      (unsigned long)ppsSequence,
+      (unsigned int)gGpsPpsDiscardRemaining);
+
+  if (length > 0 && length < (int)sizeof(line)) {
+    diagWriteLine(line);
+  }
 }
 
 static void gpsTrySaveCorrection(uint32_t now) {
@@ -1028,13 +1090,8 @@ static void gpsTrySaveCorrection(uint32_t now) {
     return;
   }
 
-  // EEPROM RP2040 — эмуляция во Flash. Не выполнять запись
-  // во время измерения и пока на GP7 недавно были импульсы.
-  if (measuring || measurementPending ||
-      (uint32_t)(now - lastPulseMs) < GPS_SAVE_IDLE_MS) {
-    return;
-  }
-
+  // DIAG намеренно не запрещает запись при активном входе B:
+  // так проверяется восстановление обоих PWM-счётчиков после Flash.
   if (gHasSavedCorrectionThisBoot &&
       (uint32_t)(now - gLastSaveMs) < GPS_SAVE_INTERVAL_MS) {
     return;
@@ -1054,14 +1111,22 @@ static void gpsTrySaveCorrection(uint32_t now) {
   EEPROM.put(EEPROM_CORRECTION_ADDR, correction);
   EEPROM.commit();
 
+  const uint32_t afterWriteMs = millis();
   gSavedCorrectionMicroHz = correction;
   gHasSavedCorrectionThisBoot = true;
-  gLastSaveMs = now;
+  gLastSaveMs = afterWriteMs;
 
-  resetCountersAfterFlashWrite();
+  uint64_t inputBase;
+  uint64_t referenceBase;
+  uint32_t ppsSequence;
+  rebaseCountersAfterFlashWrite(afterWriteMs,
+                               inputBase,
+                               referenceBase,
+                               ppsSequence);
 
-  // Отметка о фактической записи выводится после штатной процедуры сброса.
-  diagLogFlashSave(now, calibrationSecondsBeforeSave, correction);
+  // F — реальная запись; C — новые программные базы без сброса PWM.
+  diagLogFlashSave(afterWriteMs, calibrationSecondsBeforeSave, correction);
+  diagLogCounterRebase(afterWriteMs, inputBase, referenceBase, ppsSequence);
 }
 
 // ------------------------------------------------------------
@@ -1379,10 +1444,17 @@ static void gpsProcessPps(uint32_t now) {
   uint32_t sequence;
   uint64_t referenceCount;
   uint32_t ppsMicros;
-  uint32_t wrapIsrCount;
-  uint32_t wrapRecoveredCount;
+  uint32_t referenceWrapIsrCount;
+  uint32_t referenceWrapRecoveredCount;
+  uint64_t inputCount;
+  uint32_t inputWrapIsrCount;
+  uint32_t inputWrapRecoveredCount;
   readGpsPpsSnapshot(sequence, referenceCount, ppsMicros,
-                     wrapIsrCount, wrapRecoveredCount);
+                     referenceWrapIsrCount,
+                     referenceWrapRecoveredCount,
+                     inputCount,
+                     inputWrapIsrCount,
+                     inputWrapRecoveredCount);
 
   if (sequence == gpsProcessedPpsSequence) return;
 
@@ -1397,7 +1469,45 @@ static void gpsProcessPps(uint32_t now) {
     gpsCalibrationActive = false;
     gpsCalibrationSeconds = 0;
     diagLogPpsSnapshot(sequence, referenceCount, ppsMicros,
-                       wrapIsrCount, wrapRecoveredCount);
+                       referenceWrapIsrCount,
+                       referenceWrapRecoveredCount,
+                       inputCount,
+                       inputWrapIsrCount,
+                       inputWrapRecoveredCount);
+    return;
+  }
+
+  // После Flash не используем первые десять последовательных PPS.
+  // Если хотя бы один фронт пропущен, отсчёт начинается заново.
+  if (gGpsPpsDiscardRemaining > 0) {
+    if (sequenceGap != 1) {
+      gGpsPpsDiscardRemaining = GPS_POST_FLASH_DISCARD_PPS;
+      diagLogReset("FLASH_PPS_GAP", now, sequence, sequenceGap,
+                   gGpsPpsDiscardRemaining);
+    } else {
+      --gGpsPpsDiscardRemaining;
+      diagLogReset(
+          (gGpsPpsDiscardRemaining == 0) ? "FLASH_SETTLED" :
+                                           "FLASH_WARMUP",
+          now, sequence, sequenceGap, gGpsPpsDiscardRemaining);
+    }
+
+    gpsCalibrationActive = false;
+    gpsCalibrationSeconds = 0;
+
+    if (gGpsPpsDiscardRemaining == 0) {
+      gpsCalibrationActive = true;
+      gpsCalibrationStartReference = referenceCount;
+      gpsCalibrationLastReference = referenceCount;
+      gpsCalibrationStartSequence = sequence;
+    }
+
+    diagLogPpsSnapshot(sequence, referenceCount, ppsMicros,
+                       referenceWrapIsrCount,
+                       referenceWrapRecoveredCount,
+                       inputCount,
+                       inputWrapIsrCount,
+                       inputWrapRecoveredCount);
     return;
   }
 
@@ -1413,7 +1523,11 @@ static void gpsProcessPps(uint32_t now) {
     gpsCalibrationStartSequence = sequence;
     gpsCalibrationSeconds = 0;
     diagLogPpsSnapshot(sequence, referenceCount, ppsMicros,
-                       wrapIsrCount, wrapRecoveredCount);
+                       referenceWrapIsrCount,
+                       referenceWrapRecoveredCount,
+                       inputCount,
+                       inputWrapIsrCount,
+                       inputWrapRecoveredCount);
     return;
   }
 
@@ -1436,7 +1550,11 @@ static void gpsProcessPps(uint32_t now) {
     gpsCalibrationStartSequence = sequence;
     gpsCalibrationSeconds = 0;
     diagLogPpsSnapshot(sequence, referenceCount, ppsMicros,
-                       wrapIsrCount, wrapRecoveredCount);
+                       referenceWrapIsrCount,
+                       referenceWrapRecoveredCount,
+                       inputCount,
+                       inputWrapIsrCount,
+                       inputWrapRecoveredCount);
     return;
   }
 
@@ -1454,7 +1572,11 @@ static void gpsProcessPps(uint32_t now) {
   }
 
   diagLogPpsSnapshot(sequence, referenceCount, ppsMicros,
-                     wrapIsrCount, wrapRecoveredCount);
+                     referenceWrapIsrCount,
+                     referenceWrapRecoveredCount,
+                     inputCount,
+                     inputWrapIsrCount,
+                     inputWrapRecoveredCount);
 }
 
 // ============================================================
@@ -1464,7 +1586,7 @@ static void gpsProcessPps(uint32_t now) {
 void setup() {
   // USB CDC: никаких ожиданий подключения компьютера.
   Serial.begin(115200);
-  diagWriteLine("# ZeroCounter DIAG: EEPROM read-only; non-blocking PPS log\n");
+  diagWriteLine("# ZeroCounter DIAG 0.3.3: flash rebase; both PWM counters logged\n");
 
   // Считываем последнюю сохранённую поправку только для того,
   // чтобы стартовое состояние совпадало со штатной прошивкой.
@@ -1498,13 +1620,19 @@ void setup() {
 
   uint64_t initialPpsReferenceCount;
   uint32_t initialPpsMicros;
-  uint32_t initialWrapIsrCount;
-  uint32_t initialWrapRecoveredCount;
+  uint32_t initialReferenceWrapIsrCount;
+  uint32_t initialReferenceWrapRecoveredCount;
+  uint64_t initialPpsInputCount;
+  uint32_t initialInputWrapIsrCount;
+  uint32_t initialInputWrapRecoveredCount;
   readGpsPpsSnapshot(gpsProcessedPpsSequence,
                      initialPpsReferenceCount,
                      initialPpsMicros,
-                     initialWrapIsrCount,
-                     initialWrapRecoveredCount);
+                     initialReferenceWrapIsrCount,
+                     initialReferenceWrapRecoveredCount,
+                     initialPpsInputCount,
+                     initialInputWrapIsrCount,
+                     initialInputWrapRecoveredCount);
 
   gDiagLastLoopMs = now;
 
