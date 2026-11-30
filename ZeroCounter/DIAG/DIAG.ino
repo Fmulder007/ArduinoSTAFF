@@ -9,6 +9,7 @@
     - после Flash измерение входа B начинается с нового окна;
     - GPS-коррекция ждёт 10 последовательных PPS перед возобновлением;
     - запись EEPROM разрешена и при активном входе B для проверки обоих каналов;
+    - диагностический порог изменения поправки снижен до 1 мкГц;
     - USB Serial выводит данные обоих счётчиков и отмечает запись Flash.
 
   В версии 0.3.2 добавлено:
@@ -81,7 +82,7 @@
 #define GPS_UBX_MAX_PAYLOAD      512U
 #define GPS_SAVE_MIN_SECONDS     120UL
 #define GPS_SAVE_INTERVAL_MS     3600000UL
-#define GPS_SAVE_MIN_CHANGE_UHZ  100000ULL
+#define GPS_SAVE_MIN_CHANGE_UHZ  1ULL // DIAG: запуск Flash-теста при любом изменении поправки.
 #define GPS_POST_FLASH_DISCARD_PPS 10U
 
 // Масштаб рабочей частоты опоры: 1 единица = 1 микроГц.
