@@ -13,7 +13,8 @@
     resumeLabel: $('resumeLabel'), restart: $('restartButton'), previous: $('previousButton'),
     playPause: $('playPauseButton'), next: $('nextButton'), seek: $('seekInput'),
     currentTime: $('currentTime'), durationTime: $('durationTime'),
-    mute: $('volumeButton'), volume: $('volumeInput'), fullscreen: $('fullscreenButton'), rotate: $('rotateButton'),
+    mute: $('volumeButton'), volume: $('volumeInput'), radioAudio: $('radioAudioButton'),
+    fullscreen: $('fullscreenButton'), rotate: $('rotateButton'),
     download: $('downloadButton'),
     browseToolbar: $('browseToolbar'), breadcrumbs: $('breadcrumbs'), listHeader: $('listHeader'),
     list: $('itemList'), empty: $('emptyMessage'), loading: $('loadingMessage'),
@@ -42,6 +43,8 @@
     queueIndex: -1,
     currentItem: null,
     playbackEnded: false,
+    radioAudioEnabled: false,
+    audioGraph: null,
     lastSaveAt: 0,
     ignoreNextPauseSave: false,
     saveChain: Promise.resolve(),
@@ -299,6 +302,184 @@
   }
   function rotateVideo() { state.rotation=(state.rotation+90)%360; updateVideoRotation(); }
 
+
+  function audioNumber(value, fallback, minimum, maximum) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.min(maximum, Math.max(minimum, number));
+  }
+
+  function createRadioAudioGraph() {
+    if (state.audioGraph) return state.audioGraph;
+
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) {
+      throw new Error('Этот браузер не поддерживает Web Audio API');
+    }
+
+    const context = new AudioContextClass();
+    try {
+      const raw = window.TALI_AUDIO_SETTINGS || {};
+      const settings = raw.radio && typeof raw.radio === 'object' ? raw.radio : {};
+      const compressorSettings = settings.compressor || {};
+      const saturationSettings = settings.saturation || {};
+
+      const dryGain = context.createGain();
+      const radioGain = context.createGain();
+      const masterGain = context.createGain();
+
+      dryGain.gain.value = 1;
+      radioGain.gain.value = 0;
+      masterGain.gain.value = el.video.muted ? 0 : el.video.volume;
+
+      dryGain.connect(masterGain);
+      radioGain.connect(masterGain);
+      masterGain.connect(context.destination);
+
+      // Собираем обработанную ветку до подключения самого видеоплеера.
+      // Если настройка фильтров не удастся, обычная ветка останется рабочей.
+      const radioNodes = [];
+      const addRadioNode = (node) => radioNodes.push(node);
+
+      if (settings.mono !== false) {
+        const mono = context.createGain();
+        mono.channelCount = 1;
+        mono.channelCountMode = 'explicit';
+        mono.channelInterpretation = 'speakers';
+        addRadioNode(mono);
+      }
+
+      const lowCutHz = audioNumber(settings.lowCutHz, 0, 0, 5000);
+      if (lowCutHz > 0) {
+        const highPass = context.createBiquadFilter();
+        highPass.type = 'highpass';
+        highPass.frequency.value = lowCutHz;
+        highPass.Q.value = 0.707;
+        addRadioNode(highPass);
+      }
+
+      const saturationAmount = audioNumber(saturationSettings.amount, 0, 0, 8);
+      if (saturationAmount > 0) {
+        const shaper = context.createWaveShaper();
+        const curve = new Float32Array(2048);
+        const drive = Math.max(1, saturationAmount);
+        const normalization = Math.tanh(drive);
+        for (let i = 0; i < curve.length; i += 1) {
+          const x = (i * 2) / (curve.length - 1) - 1;
+          curve[i] = Math.tanh(x * drive) / normalization;
+        }
+        shaper.curve = curve;
+        shaper.oversample = '4x';
+        addRadioNode(shaper);
+      }
+
+      const highCutHz = audioNumber(settings.highCutHz, 4000, 0, 20000);
+      if (highCutHz > 0) {
+        const lowPass = context.createBiquadFilter();
+        lowPass.type = 'lowpass';
+        lowPass.frequency.value = Math.min(highCutHz, context.sampleRate / 2 - 100);
+        lowPass.Q.value = audioNumber(settings.highCutQ, 0.707, 0.1, 5);
+        addRadioNode(lowPass);
+      }
+
+      if (compressorSettings.enabled !== false) {
+        const compressor = context.createDynamicsCompressor();
+        compressor.threshold.value = audioNumber(compressorSettings.thresholdDb, -24, -100, 0);
+        compressor.knee.value = audioNumber(compressorSettings.kneeDb, 18, 0, 40);
+        compressor.ratio.value = audioNumber(compressorSettings.ratio, 2, 1, 20);
+        compressor.attack.value = audioNumber(compressorSettings.attackSeconds, 0.006, 0, 1);
+        compressor.release.value = audioNumber(compressorSettings.releaseSeconds, 0.22, 0, 1);
+        addRadioNode(compressor);
+      }
+
+      for (let i = 0; i < radioNodes.length - 1; i += 1) {
+        radioNodes[i].connect(radioNodes[i + 1]);
+      }
+      const radioInput = radioNodes.length ? radioNodes[0] : radioGain;
+      if (radioNodes.length) {
+        radioNodes[radioNodes.length - 1].connect(radioGain);
+      }
+
+      // MediaElementAudioSourceNode создаётся только один раз для этого video.
+      const source = context.createMediaElementSource(el.video);
+      source.connect(dryGain);
+      const graph = {
+        context,
+        source,
+        dryGain,
+        radioGain,
+        masterGain,
+        radioConnected: false
+      };
+      state.audioGraph = graph;
+
+      if (radioInput !== radioGain) source.connect(radioInput);
+      else source.connect(radioGain);
+      graph.radioConnected = true;
+      return graph;
+    } catch (error) {
+      // Если MediaElementSource ещё не создан, исходное воспроизведение не затронуто.
+      context.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  function setAudioParamSmooth(parameter, value, context) {
+    const now = context.currentTime;
+    parameter.cancelScheduledValues(now);
+    parameter.setTargetAtTime(value, now, 0.015);
+  }
+
+  function updateRadioAudioRouting() {
+    const graph = state.audioGraph;
+    if (!graph || graph.context.state === 'closed') return;
+
+    setAudioParamSmooth(graph.dryGain.gain, state.radioAudioEnabled ? 0 : 1, graph.context);
+    setAudioParamSmooth(graph.radioGain.gain, state.radioAudioEnabled ? 1 : 0, graph.context);
+  }
+
+  function updateAudioGraphVolume() {
+    const graph = state.audioGraph;
+    if (!graph || graph.context.state === 'closed') return;
+    const volume = el.video.muted ? 0 : audioNumber(el.video.volume, 1, 0, 1);
+    setAudioParamSmooth(graph.masterGain.gain, volume, graph.context);
+  }
+
+  function updateRadioAudioButton() {
+    const enabled = state.radioAudioEnabled;
+    el.radioAudio.classList.toggle('is-active', enabled);
+    el.radioAudio.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+    el.radioAudio.title = enabled ? 'Выключить режим АМ' : 'Включить режим АМ';
+    el.radioAudio.setAttribute('aria-label', el.radioAudio.title);
+  }
+
+  async function toggleRadioAudio() {
+    if (state.radioAudioEnabled) {
+      state.radioAudioEnabled = false;
+      updateRadioAudioRouting();
+      updateRadioAudioButton();
+      return;
+    }
+
+    try {
+      const graph = createRadioAudioGraph();
+      await graph.context.resume();
+      if (!graph.radioConnected) {
+        throw new Error('Не удалось подключить обработанную ветку звука');
+      }
+      state.radioAudioEnabled = true;
+      updateRadioAudioRouting();
+      updateAudioGraphVolume();
+      updateRadioAudioButton();
+    } catch (error) {
+      state.radioAudioEnabled = false;
+      updateRadioAudioRouting();
+      updateRadioAudioButton();
+      console.error('TALI AM audio:', error);
+      showToast('Не удалось включить АМ-режим: ' + error.message);
+    }
+  }
+
   function updatePlaybackControls() {
     const duration = Number(el.video.duration);
     const position = Number(el.video.currentTime);
@@ -320,6 +501,7 @@
     el.mute.title = muted ? 'Включить звук' : 'Выключить звук';
     el.mute.setAttribute('aria-label', el.mute.title);
     el.volume.value = String(el.video.volume);
+    updateRadioAudioButton();
 
     const fullscreen = document.fullscreenElement === el.stage ||
       document.webkitFullscreenElement === el.stage ||
@@ -1758,6 +1940,7 @@
       if (el.video.paused) el.video.play().catch(() => {});
       else el.video.pause();
     });
+    el.radioAudio.addEventListener('click', toggleRadioAudio);
     el.seek.addEventListener('input', () => {
       const duration = Number(el.video.duration);
       if (!Number.isFinite(duration) || duration <= 0) return;
@@ -1771,11 +1954,13 @@
       } else {
         el.video.muted = true;
       }
+      updateAudioGraphVolume();
       updatePlaybackControls();
     });
     el.volume.addEventListener('input', () => {
       el.video.volume = Number(el.volume.value);
       el.video.muted = false;
+      updateAudioGraphVolume();
       updatePlaybackControls();
     });
     el.fullscreen.addEventListener('click', requestVideoFullscreen);
@@ -1799,7 +1984,10 @@
       updateCurrentRowHighlight();
       updatePlaybackControls();
     });
-    el.video.addEventListener('volumechange', updatePlaybackControls);
+    el.video.addEventListener('volumechange', () => {
+      updateAudioGraphVolume();
+      updatePlaybackControls();
+    });
     el.video.addEventListener('timeupdate', () => {
       updatePlaybackControls();
       updateVisibleProgress();
