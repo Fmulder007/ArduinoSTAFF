@@ -209,12 +209,10 @@ static void initFrequencyCounters() {
   pwm_set_enabled(gReferenceSlice, true);
 }
 
-// Снимок 16-битного PWM-счётчика вместе с числом переполнений.
-// Проверка pending-флага закрывает гонку на границе переполнения.
-static uint64_t readExtendedCounter(uint slice,
-                                    volatile uint64_t &wrapCounter) {
-  const uint32_t irqState = save_and_disable_interrupts();
-
+// Чтение одного PWM-счётчика без самостоятельного управления IRQ.
+// Вызывать только внутри критического блока с отключёнными прерываниями.
+static uint64_t readExtendedCounterUnlocked(
+    uint slice, volatile uint64_t &wrapCounter) {
   uint64_t wraps = wrapCounter;
   const uint16_t before = pwm_get_counter(slice);
   const uint32_t mask = 1u << slice;
@@ -227,9 +225,31 @@ static uint64_t readExtendedCounter(uint slice,
     pwm_clear_irq(slice);
   }
 
-  restore_interrupts(irqState);
-
   return (wraps << 16) | after;
+}
+
+// Снимок одного счётчика с защитой от обработчика переполнения.
+static uint64_t readExtendedCounter(uint slice,
+                                    volatile uint64_t &wrapCounter) {
+  const uint32_t irqState = save_and_disable_interrupts();
+  const uint64_t value =
+      readExtendedCounterUnlocked(slice, wrapCounter);
+  restore_interrupts(irqState);
+  return value;
+}
+
+// Совместный снимок входного и опорного счётчиков.
+// Между чтениями двух каналов обработчик прерывания вклиниться не может.
+static void readExtendedCounters(uint64_t &inputCount,
+                                 uint64_t &referenceCount) {
+  const uint32_t irqState = save_and_disable_interrupts();
+
+  inputCount =
+      readExtendedCounterUnlocked(gInputSlice, gInputWraps);
+  referenceCount =
+      readExtendedCounterUnlocked(gReferenceSlice, gReferenceWraps);
+
+  restore_interrupts(irqState);
 }
 
 // Захват значения счётчика TCXO непосредственно на фронте GPS 1PPS.
@@ -862,10 +882,7 @@ static void resetCountersAfterFlashWrite() {
   gpio_acknowledge_irq(PIN_GPS_PPS, GPIO_IRQ_EDGE_RISE);
   gpio_set_irq_enabled(PIN_GPS_PPS, GPIO_IRQ_EDGE_RISE, true);
 
-  previousInputCount =
-      readExtendedCounter(gInputSlice, gInputWraps);
-  previousReferenceCount =
-      readExtendedCounter(gReferenceSlice, gReferenceWraps);
+  readExtendedCounters(previousInputCount, previousReferenceCount);
 
   measurementPending = false;
   measuring = false;
@@ -1299,10 +1316,7 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(PIN_GPS_PPS),
                   gpsPpsISR, RISING);
 
-  previousInputCount =
-      readExtendedCounter(gInputSlice, gInputWraps);
-  previousReferenceCount =
-      readExtendedCounter(gReferenceSlice, gReferenceWraps);
+  readExtendedCounters(previousInputCount, previousReferenceCount);
 
   const uint32_t now = millis();
   lastPulseMs = now;
@@ -1332,12 +1346,10 @@ void loop() {
   gpsUpdateValidity(now);
   gpsSendVersionPoll(now);
 
-  // Аппаратные PWM-счётчики продолжают считать независимо от loop().
-  const uint64_t inputNow =
-      readExtendedCounter(gInputSlice, gInputWraps);
-
-  const uint64_t referenceNow =
-      readExtendedCounter(gReferenceSlice, gReferenceWraps);
+  // Совместный снимок обоих аппаратных PWM-счётчиков.
+  uint64_t inputNow;
+  uint64_t referenceNow;
+  readExtendedCounters(inputNow, referenceNow);
 
   // Обнаружили новые импульсы на входе B.
   if (inputNow != previousInputCount) {
