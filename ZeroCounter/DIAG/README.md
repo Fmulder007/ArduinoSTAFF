@@ -36,7 +36,7 @@
 
 ### Поля строки P
 
-`P,uptime_ms,seq,gap,dt_us,delta_ticks,error_ticks,cal_s,gps_valid,wrap_delta,wrap_isr,wrap_recovered,ref_low,ref_hz,ref_uHz,max_loop_ms`
+`P,seq,gap,dt_us,delta_ticks,error_ticks,cal_s,gps_valid,wrap_delta,wrap_isr,wrap_recovered,max_loop_ms`
 
 - `seq` — счётчик фронтов PPS, принятых ISR RP2040.
 - `gap` — сколько PPS-событий накопилось с предыдущей обработанной записи.
@@ -48,9 +48,9 @@
 - `wrap_delta` — число учтённых переполнений опорного PWM-счётчика за интервал.
 - `wrap_isr` — сколько переполнений обработал PWM ISR.
 - `wrap_recovered` — сколько раз переполнение было обнаружено и учтено при чтении счётчика по pending-флагу.
-- `ref_low` — младшие 16 бит аппаратного счётчика в последнем снимке PPS.
-- `ref_hz.ref_uHz` — текущая рабочая оценка опоры, как на дисплее.
 - `max_loop_ms` — наибольшая пауза между проходами главного цикла за предыдущий PPS-интервал.
+
+Строка `B,seq` отмечает первую точку PPS; далее идёт одна короткая строка `P` на каждый обработанный PPS.
 
 ### На что смотреть
 
