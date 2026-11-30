@@ -87,7 +87,7 @@
 // Масштаб рабочей частоты опоры: 1 единица = 1 микроГц.
 #define REF_FREQ_SCALE           1000000ULL
 #define EEPROM_SIZE              256
-#define EEPROM_CORRECTION_ADDR   0
+#define EEPROM_REFERENCE_ADDR   0
 
 // Фиксированное окно в тиках: около 100 мс при опоре 13 МГц.
 // Фактическая частота опоры в расчёте результата берётся из GPS-калибровки.
@@ -791,7 +791,7 @@ static void applySavedReference() {
       (uint64_t)REF_MAX_HZ * REF_FREQ_SCALE;
 
   uint64_t savedReferenceMicroHz = 0;
-  EEPROM.get(EEPROM_CORRECTION_ADDR, savedReferenceMicroHz);
+  EEPROM.get(EEPROM_REFERENCE_ADDR, savedReferenceMicroHz);
 
   // Диапазон 4...40 МГц также отбрасывает пустую EEPROM и старый формат.
   if (savedReferenceMicroHz < minimumReferenceMicroHz ||
@@ -889,7 +889,7 @@ static void gpsTrySaveReference(uint32_t now) {
     return;
   }
 
-  EEPROM.put(EEPROM_CORRECTION_ADDR, gWorkingReferenceMicroHz);
+  EEPROM.put(EEPROM_REFERENCE_ADDR, gWorkingReferenceMicroHz);
   EEPROM.commit();
   gSavedReferenceMicroHz = gWorkingReferenceMicroHz;
 
