@@ -75,14 +75,16 @@
 #define GPS_POLL_INTERVAL_MS     5000UL
 #define GPS_POLL_TIMEOUT_MS      12000UL
 #define GPS_UBX_MAX_PAYLOAD      512U
+
+// GPS-калибровка: 1 минута секундных интервалов.
+#define GPS_CALIBRATION_BUFFER_SIZE 60U
+
 // Условия записи измеренной частоты в EEPROM.
-#define GPS_SAVE_MIN_CHANGE_UHZ  50000ULL  // Строго больше 0,05 Гц.
-#define GPS_SAVE_BOOT_PPS        1200UL    // Не менее 1200 PPS с включения.
-#define GPS_SAVE_INTERVAL_PPS    3600UL    // Не менее 3600 PPS после записи в этом сеансе.
+#define GPS_SAVE_MIN_CHANGE_UHZ  50000ULL
+#define GPS_SAVE_BOOT_PPS        (GPS_CALIBRATION_BUFFER_SIZE * 2UL)
+#define GPS_SAVE_INTERVAL_PPS    3600UL
 #define GPS_SAVE_IDLE_MS         1000UL
 
-// GPS-калибровка: 10 минут секундных интервалов до применения поправки.
-#define GPS_CALIBRATION_BUFFER_SIZE 600U
 
 // Допуск образца относительно медианы. Всё, что дальше ±10 Гц,
 // не участвует в среднем; значение можно уточнить по реальному журналу.
@@ -585,6 +587,7 @@ static void oledShowFrequency(uint32_t frequencyHz,
   }
 
   // Десятичная точка в нижней части строки.
+  referenceX += 1;
   oledFillRect(referenceX - 1, referenceY + 5, 2, 2);
   referenceX += 2;
 
