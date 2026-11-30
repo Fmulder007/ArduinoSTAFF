@@ -767,7 +767,7 @@ static void addGpsCalibrationSample(uint32_t intervalTicks) {
 
   if (acceptedCount > 0) {
     // Среднее оставшихся образцов с округлением до ближайшего микроГц.
-    // 600 * 13,650,000 * 1,000,000 укладывается в uint64_t.
+    // 600 * 40,000,000 * 1,000,000 укладывается в uint64_t.
     gWorkingReferenceMicroHz =
         (acceptedTicksSum * REF_FREQ_SCALE + acceptedCount / 2U) /
         acceptedCount;
@@ -1399,8 +1399,8 @@ void loop() {
     }
   }
 
-  // Сохраняем поправку только после 120 секунд непрерывной GPS-калибровки,
-  // при отсутствии сигнала на входе B; запись не чаще одного раза в час.
+  // Сохраняем абсолютную частоту при выполнении PPS-порогов,
+  // наличии валидного GPS и отсутствии активности на входе B.
   gpsTrySaveReference(now);
 
   if ((uint32_t)(now - lastDisplayMs) >= DISPLAY_INTERVAL_MS) {
