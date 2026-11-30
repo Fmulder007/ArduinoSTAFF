@@ -1,10 +1,11 @@
 /*
   ZeroCounter — частотомер для Waveshare RP2040-Zero
-  Версия 0.4.0
+  Версия 0.5.0
 
-  В версии 0.4.0 добавлено:
-    - GPS-калибровка TCXO по кольцевому буферу 600 секундных интервалов;
-    - медианная отбраковка выбросов и целочисленное среднее оставшихся значений.
+  В версии 0.5.0 добавлено:
+    - автоматическое определение частоты TCXO по GPS 1PPS без заданного номинала;
+    - сохранение абсолютной измеренной частоты TCXO в EEPROM;
+    - условия записи EEPROM по количеству PPS с начала сеанса и после записи.
 
   В версии 0.3.0 добавлены:
     - приём NMEA по UART0 и контроль действительности GPS;
@@ -48,10 +49,11 @@
 // ПОЛЬЗОВАТЕЛЬСКИЕ НАСТРОЙКИ
 // ============================================================
 
-// Номинальная частота внешнего TCXO, Гц.
-// Для другого опорника меняется только этот define.
-// GPS уточняет фактическую частоту отдельно, с дробной частью до микроГц.
-#define REF_FREQ_HZ       13000000UL
+// Частота по умолчанию, если EEPROM не содержит допустимого значения.
+// GPS самостоятельно определяет фактическую частоту TCXO.
+#define REF_DEFAULT_HZ    13000000UL
+#define REF_MIN_HZ         4000000UL
+#define REF_MAX_HZ        40000000UL
 
 // Коэффициент внешнего прескалера на входе B.
 #define PRESCALER_K       1UL
@@ -69,9 +71,10 @@
 #define GPS_POLL_INTERVAL_MS     5000UL
 #define GPS_POLL_TIMEOUT_MS      12000UL
 #define GPS_UBX_MAX_PAYLOAD      512U
-#define GPS_SAVE_MIN_SECONDS     120UL
-#define GPS_SAVE_INTERVAL_MS     3600000UL
-#define GPS_SAVE_MIN_CHANGE_UHZ  100000ULL
+// Условия записи измеренной частоты в EEPROM.
+#define GPS_SAVE_MIN_CHANGE_UHZ  50000ULL  // Строго больше 0,05 Гц.
+#define GPS_SAVE_BOOT_PPS        1200UL    // Не менее 1200 PPS с включения.
+#define GPS_SAVE_INTERVAL_PPS    3600UL    // Не менее 3600 PPS после записи в этом сеансе.
 #define GPS_SAVE_IDLE_MS         1000UL
 
 // GPS-калибровка: 10 минут секундных интервалов до применения поправки.
@@ -86,19 +89,9 @@
 #define EEPROM_SIZE              256
 #define EEPROM_CORRECTION_ADDR   0
 
-// Окно счёта в импульсах опоры: REF_FREQ_HZ * GATE_MS / 1000.
-// Приведение к uint64_t обязательно: произведение может
-// достигать 4e10 и не помещается в 32-битный unsigned long.
-// Каст допустим, потому что макрос используется только в
-// рантайме — препроцессорных проверок с ним больше нет.
-// Усечение деления (если REF_FREQ_HZ не кратен 1000) на точность
-// не влияет: длина окна лишь чуть отличается от задуманной,
-// а в формуле участвует фактическое число импульсов опоры.
-#define GATE_REF_COUNTS   ((uint64_t)REF_FREQ_HZ * GATE_MS / 1000UL)
-
-#if (REF_FREQ_HZ < 4000000UL) || (REF_FREQ_HZ > 40000000UL)
-  #error "REF_FREQ_HZ must be in range 4000000...40000000 Hz"
-#endif
+// Фиксированное окно в тиках: около 100 мс при опоре 13 МГц.
+// Фактическая частота опоры в расчёте результата берётся из GPS-калибровки.
+#define GATE_REF_COUNTS   ((uint64_t)REF_DEFAULT_HZ * GATE_MS / 1000UL)
 
 #if (PRESCALER_K < 1UL) || (PRESCALER_K > 256UL)
   #error "PRESCALER_K must be in range 1...256"
@@ -633,13 +626,16 @@ static uint32_t lastBlinkMs = 0;
 
 static uint32_t displayedFrequencyHz = 0;
 
-// Рабочая частота хранится в микроГц. REF_FREQ_HZ остаётся
-// единственным номинальным значением, задаваемым пользователем.
+// Рабочая и сохранённая частоты хранятся непосредственно в микроГц.
 static uint64_t gWorkingReferenceMicroHz =
-    (uint64_t)REF_FREQ_HZ * REF_FREQ_SCALE;
-static int64_t gSavedCorrectionMicroHz = 0;
-static bool gHasSavedCorrectionThisBoot = false;
-static uint32_t gLastSaveMs = 0;
+    (uint64_t)REF_DEFAULT_HZ * REF_FREQ_SCALE;
+static uint64_t gSavedReferenceMicroHz =
+    (uint64_t)REF_DEFAULT_HZ * REF_FREQ_SCALE;
+
+// Номер PPS при запуске и при последней записи в текущем сеансе.
+static uint32_t gGpsPpsSequenceAtBoot = 0;
+static uint32_t gGpsPpsSequenceAtLastSave = 0;
+static bool gHasSavedReferenceThisSession = false;
 
 // Состояние GPS-приёмника и NMEA.
 static char gpsLine[128];
@@ -688,8 +684,6 @@ static uint8_t gpsUbxReceivedChecksumA = 0;
 static uint32_t gpsProcessedPpsSequence = 0;
 static bool gpsCalibrationActive = false;
 static uint64_t gpsCalibrationLastReference = 0;
-static uint32_t gpsCalibrationSeconds = 0;
-
 static uint32_t gpsCalibrationSamples[GPS_CALIBRATION_BUFFER_SIZE];
 static uint32_t gpsCalibrationSortBuffer[GPS_CALIBRATION_BUFFER_SIZE];
 static uint16_t gpsCalibrationSampleCount = 0;
@@ -697,7 +691,6 @@ static uint16_t gpsCalibrationWriteIndex = 0;
 
 static void resetGpsCalibration() {
   gpsCalibrationActive = false;
-  gpsCalibrationSeconds = 0;
   gpsCalibrationSampleCount = 0;
   gpsCalibrationWriteIndex = 0;
 }
@@ -782,50 +775,33 @@ static void addGpsCalibrationSample(uint32_t intervalTicks) {
 }
 
 // ------------------------------------------------------------
-// EEPROM: сохраняется поправка относительно REF_FREQ_HZ.
-// Поэтому при изменении номинала достаточно изменить один define.
+// EEPROM: хранится абсолютная измеренная частота TCXO в микроГц.
+// Старый формат (поправка относительно 13 МГц) не попадает в допустимый
+// диапазон и автоматически заменяется частотой по умолчанию.
 // ------------------------------------------------------------
 
-static int64_t getReferenceCorrectionMicroHz(uint64_t referenceMicroHz) {
-  const uint64_t nominalMicroHz =
-      (uint64_t)REF_FREQ_HZ * REF_FREQ_SCALE;
-
-  if (referenceMicroHz >= nominalMicroHz) {
-    return (int64_t)(referenceMicroHz - nominalMicroHz);
-  }
-
-  return -(int64_t)(nominalMicroHz - referenceMicroHz);
+static uint64_t absoluteDifferenceUint64(uint64_t a, uint64_t b) {
+  return (a >= b) ? (a - b) : (b - a);
 }
 
-static uint64_t absoluteDifferenceInt64(int64_t a, int64_t b) {
-  return (a >= b) ? (uint64_t)(a - b) : (uint64_t)(b - a);
-}
+static void applySavedReference() {
+  const uint64_t minimumReferenceMicroHz =
+      (uint64_t)REF_MIN_HZ * REF_FREQ_SCALE;
+  const uint64_t maximumReferenceMicroHz =
+      (uint64_t)REF_MAX_HZ * REF_FREQ_SCALE;
 
-static void applySavedReferenceCorrection() {
-  const uint64_t nominalMicroHz =
-      (uint64_t)REF_FREQ_HZ * REF_FREQ_SCALE;
+  uint64_t savedReferenceMicroHz = 0;
+  EEPROM.get(EEPROM_CORRECTION_ADDR, savedReferenceMicroHz);
 
-  const int64_t correctionLimit =
-      (int64_t)(nominalMicroHz / 20ULL); // Допуск сохранённой поправки ±5%.
-
-  int64_t correction = 0;
-  EEPROM.get(EEPROM_CORRECTION_ADDR, correction);
-
-  // Проверка диапазона также отбрасывает незаписанную/стёртую EEPROM.
-  if (correction == -1 ||
-      correction < -correctionLimit || correction > correctionLimit) {
-    correction = 0;
+  // Диапазон 4...40 МГц также отбрасывает пустую EEPROM и старый формат.
+  if (savedReferenceMicroHz < minimumReferenceMicroHz ||
+      savedReferenceMicroHz > maximumReferenceMicroHz) {
+    savedReferenceMicroHz =
+        (uint64_t)REF_DEFAULT_HZ * REF_FREQ_SCALE;
   }
 
-  gSavedCorrectionMicroHz = correction;
-
-  if (correction >= 0) {
-    gWorkingReferenceMicroHz =
-        nominalMicroHz + (uint64_t)correction;
-  } else {
-    gWorkingReferenceMicroHz =
-        nominalMicroHz - (uint64_t)(-correction);
-  }
+  gSavedReferenceMicroHz = savedReferenceMicroHz;
+  gWorkingReferenceMicroHz = savedReferenceMicroHz;
 }
 
 static void resetCountersAfterFlashWrite() {
@@ -874,13 +850,11 @@ static void resetCountersAfterFlashWrite() {
   readGpsPpsSnapshot(sequence, referenceCount);
   gpsProcessedPpsSequence = sequence;
   gpsCalibrationActive = false;
-  gpsCalibrationSeconds = 0;
 }
 
-static void gpsTrySaveCorrection(uint32_t now) {
+static void gpsTrySaveReference(uint32_t now) {
   if (!gpsDataValid ||
-      gpsCalibrationSampleCount < GPS_CALIBRATION_BUFFER_SIZE ||
-      gpsCalibrationSeconds < GPS_SAVE_MIN_SECONDS) {
+      gpsCalibrationSampleCount < GPS_CALIBRATION_BUFFER_SIZE) {
     return;
   }
 
@@ -891,28 +865,39 @@ static void gpsTrySaveCorrection(uint32_t now) {
     return;
   }
 
-  if (gHasSavedCorrectionThisBoot &&
-      (uint32_t)(now - gLastSaveMs) < GPS_SAVE_INTERVAL_MS) {
+  uint32_t currentPpsSequence;
+  uint64_t ignoredReferenceCount;
+  readGpsPpsSnapshot(currentPpsSequence, ignoredReferenceCount);
+
+  // Первая запись разрешается после 1200 PPS с момента включения.
+  if ((uint32_t)(currentPpsSequence - gGpsPpsSequenceAtBoot) <
+      GPS_SAVE_BOOT_PPS) {
     return;
   }
 
-  const int64_t correction =
-      getReferenceCorrectionMicroHz(gWorkingReferenceMicroHz);
+  // После первой записи в этом сеансе выдерживаем ещё 3600 PPS.
+  if (gHasSavedReferenceThisSession &&
+      (uint32_t)(currentPpsSequence - gGpsPpsSequenceAtLastSave) <
+      GPS_SAVE_INTERVAL_PPS) {
+    return;
+  }
 
-  if (absoluteDifferenceInt64(correction,
-                              gSavedCorrectionMicroHz) <
+  // Сохраняем только при отличии строго больше 0,05 Гц.
+  if (absoluteDifferenceUint64(gWorkingReferenceMicroHz,
+                               gSavedReferenceMicroHz) <=
       GPS_SAVE_MIN_CHANGE_UHZ) {
     return;
   }
 
-  EEPROM.put(EEPROM_CORRECTION_ADDR, correction);
+  EEPROM.put(EEPROM_CORRECTION_ADDR, gWorkingReferenceMicroHz);
   EEPROM.commit();
+  gSavedReferenceMicroHz = gWorkingReferenceMicroHz;
 
-  gSavedCorrectionMicroHz = correction;
-  gHasSavedCorrectionThisBoot = true;
-  gLastSaveMs = now;
-
+  // Запись Flash временно останавливает счётчики. Начинаем отсчёт
+  // интервала до следующей записи с номера PPS после этой операции.
   resetCountersAfterFlashWrite();
+  readGpsPpsSnapshot(gGpsPpsSequenceAtLastSave, ignoredReferenceCount);
+  gHasSavedReferenceThisSession = true;
 }
 
 // ------------------------------------------------------------
@@ -1233,7 +1218,6 @@ static void gpsProcessPps() {
   if (!gpsCalibrationActive) {
     gpsCalibrationActive = true;
     gpsCalibrationLastReference = referenceCount;
-    gpsCalibrationSeconds = 0;
     return;
   }
 
@@ -1248,18 +1232,17 @@ static void gpsProcessPps() {
       referenceCount - gpsCalibrationLastReference;
   gpsCalibrationLastReference = referenceCount;
 
-  const uint64_t nominalTicks = (uint64_t)REF_FREQ_HZ;
-  const uint64_t minimumTicks = nominalTicks - nominalTicks / 20ULL;
-  const uint64_t maximumTicks = nominalTicks + nominalTicks / 20ULL;
+  const uint64_t minimumTicks = (uint64_t)REF_MIN_HZ;
+  const uint64_t maximumTicks = (uint64_t)REF_MAX_HZ;
 
-  // Неполноценный интервал пропускаем, но не очищаем весь буфер.
+  // Принимаем любую опору в поддерживаемом диапазоне 4...40 МГц.
+  // Проверка не привязана к прежнему номиналу 13 МГц.
   if (intervalTicks < minimumTicks ||
       intervalTicks > maximumTicks) {
     return;
   }
 
   addGpsCalibrationSample((uint32_t)intervalTicks);
-  ++gpsCalibrationSeconds;
 }
 
 // ============================================================
@@ -1267,9 +1250,9 @@ static void gpsProcessPps() {
 // ============================================================
 
 void setup() {
-  // Считываем последнюю GPS-поправку относительно REF_FREQ_HZ.
+  // Считываем последнюю непосредственно измеренную частоту TCXO.
   EEPROM.begin(EEPROM_SIZE);
-  applySavedReferenceCorrection();
+  applySavedReference();
 
   oledBegin();
   initFrequencyCounters();
@@ -1299,6 +1282,9 @@ void setup() {
   uint64_t initialPpsReferenceCount;
   readGpsPpsSnapshot(gpsProcessedPpsSequence,
                      initialPpsReferenceCount);
+  // Счётчик PPS начинается с нуля при каждом включении RP2040.
+  gGpsPpsSequenceAtBoot = 0;
+  gGpsPpsSequenceAtLastSave = gGpsPpsSequenceAtBoot;
 
   oledShowFrequency(0, false, false, false, gWorkingReferenceMicroHz);
 }
@@ -1415,7 +1401,7 @@ void loop() {
 
   // Сохраняем поправку только после 120 секунд непрерывной GPS-калибровки,
   // при отсутствии сигнала на входе B; запись не чаще одного раза в час.
-  gpsTrySaveCorrection(now);
+  gpsTrySaveReference(now);
 
   if ((uint32_t)(now - lastDisplayMs) >= DISPLAY_INTERVAL_MS) {
     lastDisplayMs += DISPLAY_INTERVAL_MS;
