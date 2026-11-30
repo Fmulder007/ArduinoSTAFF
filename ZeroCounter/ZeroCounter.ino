@@ -1,9 +1,10 @@
 /*
   ZeroCounter — частотомер для Waveshare RP2040-Zero
-  Версия 0.3.2
+  Версия 0.4.0
 
-  В версии 0.3.2 добавлено:
-    - синхронное мигание CNT и SAT от общей фазы.
+  В версии 0.4.0 добавлено:
+    - GPS-калибровка TCXO по кольцевому буферу 600 секундных интервалов;
+    - медианная отбраковка выбросов и целочисленное среднее оставшихся значений.
 
   В версии 0.3.0 добавлены:
     - приём NMEA по UART0 и контроль действительности GPS;
@@ -72,6 +73,13 @@
 #define GPS_SAVE_INTERVAL_MS     3600000UL
 #define GPS_SAVE_MIN_CHANGE_UHZ  100000ULL
 #define GPS_SAVE_IDLE_MS         1000UL
+
+// GPS-калибровка: 10 минут секундных интервалов до применения поправки.
+#define GPS_CALIBRATION_BUFFER_SIZE 600U
+
+// Допуск образца относительно медианы. Всё, что дальше ±10 Гц,
+// не участвует в среднем; значение можно уточнить по реальному журналу.
+#define GPS_MEDIAN_REJECT_HZ        10UL
 
 // Масштаб рабочей частоты опоры: 1 единица = 1 микроГц.
 #define REF_FREQ_SCALE           1000000ULL
@@ -316,33 +324,6 @@ static uint64_t multiplyDivideRoundScaled(uint64_t a,
   return result;
 }
 
-// Оценка частоты TCXO: totalTicks * REF_FREQ_SCALE / elapsedSeconds.
-static uint64_t calculateReferenceMicroHz(uint64_t totalTicks,
-                                          uint32_t elapsedSeconds) {
-  if (elapsedSeconds == 0) {
-    return (uint64_t)REF_FREQ_HZ * REF_FREQ_SCALE;
-  }
-
-  const uint64_t whole = totalTicks / elapsedSeconds;
-  const uint64_t part = totalTicks % elapsedSeconds;
-
-  uint64_t fractionalQuotient = 0;
-  uint64_t fractionalRemainder = 0;
-  multiplyFractionDivide(part, REF_FREQ_SCALE, elapsedSeconds,
-                         fractionalQuotient,
-                         fractionalRemainder);
-
-  uint64_t result = whole * REF_FREQ_SCALE + fractionalQuotient;
-  const uint64_t threshold =
-      ((uint64_t)elapsedSeconds >> 1) +
-      ((uint64_t)elapsedSeconds & 1ULL);
-
-  if (fractionalRemainder >= threshold) {
-    ++result;
-  }
-
-  return result;
-}
 
 // ============================================================
 // МИНИМАЛЬНЫЙ ДРАЙВЕР OLED SSD1306
@@ -703,13 +684,102 @@ static uint8_t gpsUbxChecksumA = 0;
 static uint8_t gpsUbxChecksumB = 0;
 static uint8_t gpsUbxReceivedChecksumA = 0;
 
-// Накопительная GPS-калибровка TCXO между фронтами 1PPS.
+// GPS-калибровка TCXO по отдельным секундным интервалам PPS.
 static uint32_t gpsProcessedPpsSequence = 0;
 static bool gpsCalibrationActive = false;
-static uint64_t gpsCalibrationStartReference = 0;
 static uint64_t gpsCalibrationLastReference = 0;
-static uint32_t gpsCalibrationStartSequence = 0;
 static uint32_t gpsCalibrationSeconds = 0;
+
+static uint32_t gpsCalibrationSamples[GPS_CALIBRATION_BUFFER_SIZE];
+static uint32_t gpsCalibrationSortBuffer[GPS_CALIBRATION_BUFFER_SIZE];
+static uint16_t gpsCalibrationSampleCount = 0;
+static uint16_t gpsCalibrationWriteIndex = 0;
+
+static void resetGpsCalibration() {
+  gpsCalibrationActive = false;
+  gpsCalibrationSeconds = 0;
+  gpsCalibrationSampleCount = 0;
+  gpsCalibrationWriteIndex = 0;
+}
+
+// Сортировка копии буфера методом Шелла. Выполняется только после
+// заполнения окна и затем один раз на каждый новый секундный образец.
+static void sortGpsCalibrationSamples() {
+  for (uint16_t gap = GPS_CALIBRATION_BUFFER_SIZE / 2U;
+       gap > 0;
+       gap /= 2U) {
+    for (uint16_t i = gap; i < GPS_CALIBRATION_BUFFER_SIZE; ++i) {
+      const uint32_t value = gpsCalibrationSortBuffer[i];
+      uint16_t j = i;
+
+      while (j >= gap &&
+             gpsCalibrationSortBuffer[j - gap] > value) {
+        gpsCalibrationSortBuffer[j] =
+            gpsCalibrationSortBuffer[j - gap];
+        j -= gap;
+      }
+
+      gpsCalibrationSortBuffer[j] = value;
+    }
+  }
+}
+
+// Добавляет один полноценный секундный интервал.
+// До заполнения буфера рабочая частота остаётся прежней.
+static void addGpsCalibrationSample(uint32_t intervalTicks) {
+  gpsCalibrationSamples[gpsCalibrationWriteIndex] = intervalTicks;
+
+  ++gpsCalibrationWriteIndex;
+  if (gpsCalibrationWriteIndex >= GPS_CALIBRATION_BUFFER_SIZE) {
+    gpsCalibrationWriteIndex = 0;
+  }
+
+  if (gpsCalibrationSampleCount < GPS_CALIBRATION_BUFFER_SIZE) {
+    ++gpsCalibrationSampleCount;
+  }
+
+  if (gpsCalibrationSampleCount < GPS_CALIBRATION_BUFFER_SIZE) {
+    return;
+  }
+
+  memcpy(gpsCalibrationSortBuffer,
+         gpsCalibrationSamples,
+         sizeof(gpsCalibrationSamples));
+  sortGpsCalibrationSamples();
+
+  // Медиана 600 значений — среднее двух центральных элементов.
+  // Храним её удвоенной, чтобы не терять половину герца.
+  const uint64_t medianTwice =
+      (uint64_t)gpsCalibrationSortBuffer[299] +
+      (uint64_t)gpsCalibrationSortBuffer[300];
+  const uint64_t rejectDistanceTwice =
+      (uint64_t)GPS_MEDIAN_REJECT_HZ * 2ULL;
+
+  uint64_t acceptedTicksSum = 0;
+  uint16_t acceptedCount = 0;
+
+  for (uint16_t i = 0; i < GPS_CALIBRATION_BUFFER_SIZE; ++i) {
+    const uint64_t sampleTwice =
+        (uint64_t)gpsCalibrationSamples[i] * 2ULL;
+    const uint64_t distanceTwice =
+        (sampleTwice >= medianTwice) ?
+            (sampleTwice - medianTwice) :
+            (medianTwice - sampleTwice);
+
+    if (distanceTwice <= rejectDistanceTwice) {
+      acceptedTicksSum += gpsCalibrationSamples[i];
+      ++acceptedCount;
+    }
+  }
+
+  if (acceptedCount > 0) {
+    // Среднее оставшихся образцов с округлением до ближайшего микроГц.
+    // 600 * 13,650,000 * 1,000,000 укладывается в uint64_t.
+    gWorkingReferenceMicroHz =
+        (acceptedTicksSum * REF_FREQ_SCALE + acceptedCount / 2U) /
+        acceptedCount;
+  }
+}
 
 // ------------------------------------------------------------
 // EEPROM: сохраняется поправка относительно REF_FREQ_HZ.
@@ -809,6 +879,7 @@ static void resetCountersAfterFlashWrite() {
 
 static void gpsTrySaveCorrection(uint32_t now) {
   if (!gpsDataValid ||
+      gpsCalibrationSampleCount < GPS_CALIBRATION_BUFFER_SIZE ||
       gpsCalibrationSeconds < GPS_SAVE_MIN_SECONDS) {
     return;
   }
@@ -1095,8 +1166,7 @@ static void gpsUpdateReceiverPresence(uint32_t now) {
     gpsRmcSeen = false;
     gpsGgaValid = false;
     gpsRmcValid = false;
-    gpsCalibrationActive = false;
-    gpsCalibrationSeconds = 0;
+    resetGpsCalibration();
   }
 }
 
@@ -1137,14 +1207,13 @@ static void gpsUpdateValidity(uint32_t now) {
       (uint32_t)(now - gpsRmcLastMs) <= GPS_VALID_TIMEOUT_MS;
 
   if (!gpsDataValid) {
-    gpsCalibrationActive = false;
-    gpsCalibrationSeconds = 0;
+    resetGpsCalibration();
   }
 }
 
 // Обрабатываем каждый принятый фронт 1PPS.
-// Первый фронт — только начальная метка; оценка появляется
-// после первого полного секундного интервала и уточняется далее.
+// Первый фронт задаёт начальную отметку. Каждый следующий корректный
+// секундный интервал добавляется в кольцевой буфер.
 static void gpsProcessPps() {
   uint32_t sequence;
   uint64_t referenceCount;
@@ -1157,50 +1226,40 @@ static void gpsProcessPps() {
   gpsProcessedPpsSequence = sequence;
 
   if (!gpsDataValid) {
-    gpsCalibrationActive = false;
+    resetGpsCalibration();
+    return;
+  }
+
+  if (!gpsCalibrationActive) {
+    gpsCalibrationActive = true;
+    gpsCalibrationLastReference = referenceCount;
     gpsCalibrationSeconds = 0;
     return;
   }
 
-  if (!gpsCalibrationActive || sequenceGap != 1) {
-    gpsCalibrationActive = true;
-    gpsCalibrationStartReference = referenceCount;
+  // Пропущенные PPS не превращаем в один длинный образец.
+  // Берём текущую точку как новую базу, старые данные буфера сохраняем.
+  if (sequenceGap != 1) {
     gpsCalibrationLastReference = referenceCount;
-    gpsCalibrationStartSequence = sequence;
-    gpsCalibrationSeconds = 0;
     return;
   }
 
   const uint64_t intervalTicks =
       referenceCount - gpsCalibrationLastReference;
+  gpsCalibrationLastReference = referenceCount;
 
   const uint64_t nominalTicks = (uint64_t)REF_FREQ_HZ;
   const uint64_t minimumTicks = nominalTicks - nominalTicks / 20ULL;
   const uint64_t maximumTicks = nominalTicks + nominalTicks / 20ULL;
 
-  // Защита от ложного фронта/потери импульса. При нарушении
-  // интервала начинаем новую базу, не включая плохой интервал.
+  // Неполноценный интервал пропускаем, но не очищаем весь буфер.
   if (intervalTicks < minimumTicks ||
       intervalTicks > maximumTicks) {
-    gpsCalibrationStartReference = referenceCount;
-    gpsCalibrationLastReference = referenceCount;
-    gpsCalibrationStartSequence = sequence;
-    gpsCalibrationSeconds = 0;
     return;
   }
 
-  gpsCalibrationLastReference = referenceCount;
-
-  const uint32_t elapsedSeconds =
-      sequence - gpsCalibrationStartSequence;
-  const uint64_t totalTicks =
-      referenceCount - gpsCalibrationStartReference;
-
-  if (elapsedSeconds > 0) {
-    gWorkingReferenceMicroHz =
-        calculateReferenceMicroHz(totalTicks, elapsedSeconds);
-    gpsCalibrationSeconds = elapsedSeconds;
-  }
+  addGpsCalibrationSample((uint32_t)intervalTicks);
+  ++gpsCalibrationSeconds;
 }
 
 // ============================================================
