@@ -80,7 +80,7 @@
 #define GPS_UBX_MAX_PAYLOAD      512U
 
 // GPS-калибровка: 1 минута секундных интервалов.
-#define GPS_CALIBRATION_BUFFER_SIZE 60U
+#define GPS_CALIBRATION_BUFFER_SIZE 120U
 
 // Условия записи измеренной частоты в EEPROM.
 #define GPS_SAVE_MIN_CHANGE_UHZ  50000ULL
