@@ -1,6 +1,9 @@
 /*
   ZeroCounter — частотомер для Waveshare RP2040-Zero
-  Версия 0.5.1
+  Версия 0.5.2
+
+  В версии 0.5.2 добавлено:
+    - настройка допуска медианной отбраковки в тиках секундного интервала.
 
   В версии 0.5.1 добавлено:
     - расчёт длительности измерительного окна от фактической частоты опоры;
@@ -86,9 +89,9 @@
 #define GPS_SAVE_IDLE_MS         1000UL
 
 
-// Допуск образца относительно медианы. Всё, что дальше ±10 Гц,
-// не участвует в среднем; значение можно уточнить по реальному журналу.
-#define GPS_MEDIAN_REJECT_HZ        10UL
+// Максимальное отклонение образца от медианы, тиков за 1 PPS.
+// Для секундного интервала разница в тиках численно равна отклонению в Гц.
+#define GPS_MEDIAN_REJECT_TICKS        10UL
 
 // Масштаб рабочей частоты опоры: 1 единица = 1 микроГц.
 #define REF_FREQ_SCALE           1000000ULL
@@ -771,7 +774,7 @@ static void addGpsCalibrationSample(uint32_t intervalTicks) {
         (uint64_t)gpsCalibrationSortBuffer[medianCenter] * 2ULL;
   }
   const uint64_t rejectDistanceTwice =
-      (uint64_t)GPS_MEDIAN_REJECT_HZ * 2ULL;
+      (uint64_t)GPS_MEDIAN_REJECT_TICKS * 2ULL;
 
   uint64_t acceptedTicksSum = 0;
   uint16_t acceptedCount = 0;
