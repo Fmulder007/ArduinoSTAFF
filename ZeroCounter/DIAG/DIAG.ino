@@ -771,7 +771,7 @@ static void diagLogReset(const char *reason,
                          uint32_t intervalTicks) {
   char line[96];
   const int length = snprintf(
-      line, sizeof(line), "R,%lu,%s,%lu,%lu,%lu\\n",
+      line, sizeof(line), "R,%lu,%s,%lu,%lu,%lu\n",
       (unsigned long)now,
       reason,
       (unsigned long)sequence,
@@ -786,7 +786,7 @@ static void diagLogReset(const char *reason,
 static void diagLogValidity(uint32_t now) {
   char line[96];
   const int length = snprintf(
-      line, sizeof(line), "V,%lu,%u,%u,%u,%u,%lu,%lu\\n",
+      line, sizeof(line), "V,%lu,%u,%u,%u,%u,%lu,%lu\n",
       (unsigned long)now,
       gpsDataValid ? 1u : 0u,
       gpsReceiverPresent ? 1u : 0u,
@@ -810,16 +810,12 @@ static void diagTrackLoop(uint32_t now) {
   gDiagLastLoopMs = now;
 }
 
-static void diagLogPps(uint32_t now) {
-  uint32_t sequence;
-  uint64_t referenceCount;
-  uint32_t ppsMicros;
-  uint32_t wrapIsrCount;
-  uint32_t wrapRecoveredCount;
-
-  readGpsPpsSnapshot(sequence, referenceCount, ppsMicros,
-                     wrapIsrCount, wrapRecoveredCount);
-
+static void diagLogPpsSnapshot(uint32_t now,
+                                  uint32_t sequence,
+                                  uint64_t referenceCount,
+                                  uint32_t ppsMicros,
+                                  uint32_t wrapIsrCount,
+                                  uint32_t wrapRecoveredCount) {
   if (gDiagPpsBaselineReady && sequence == gDiagLastPpsSequence) {
     return;
   }
@@ -835,7 +831,9 @@ static void diagLogPps(uint32_t now) {
 
     char line[48];
     const int length = snprintf(
-        line, sizeof(line), "B,%lu\\n", (unsigned long)sequence);
+        line, sizeof(line), "B,%lu,%lu\n",
+        (unsigned long)now,
+        (unsigned long)sequence);
     if (length > 0 && length < (int)sizeof(line)) {
       diagWriteLine(line);
     }
@@ -873,12 +871,13 @@ static void diagLogPps(uint32_t now) {
   const uint32_t referenceLow = (uint32_t)(referenceCount & 0xFFFFULL);
 
   // CSV:
-  // P,seq,gap,dt_us,delta_ticks,error_ticks,cal_s,gps_valid,
+  // P,uptime_ms,seq,gap,dt_us,delta_ticks,error_ticks,cal_s,gps_valid,
   //   wrap_delta,wrap_isr,wrap_recovered,ref_low,ref_hz,ref_uHz,max_loop_ms
   char line[160];
   const int length = snprintf(
       line, sizeof(line),
-      "P,%lu,%lu,%lu,%lu,%ld,%lu,%u,%lu,%lu,%lu,%lu,%lu.%06lu,%lu\\n",
+      "P,%lu,%lu,%lu,%lu,%lu,%ld,%lu,%u,%lu,%lu,%lu,%lu,%lu.%06lu,%lu\n",
+      (unsigned long)now,
       (unsigned long)sequence,
       (unsigned long)sequenceGap,
       (unsigned long)deltaMicros,
@@ -906,7 +905,6 @@ static void diagLogPps(uint32_t now) {
   gDiagLastWrapTotal = wrapTotal;
   gDiagMaxLoopGapMs = 0;
 }
-
 // ------------------------------------------------------------
 // EEPROM: сохраняется поправка относительно REF_FREQ_HZ.
 // Поэтому при изменении номинала достаточно изменить один define.
@@ -983,7 +981,7 @@ static void gpsCheckSaveCandidate(uint32_t now) {
   if (!gDiagSaveCandidateReported) {
     char line[64];
     const int length = snprintf(
-        line, sizeof(line), "SAVE_WOULD,%lu\\n", (unsigned long)now);
+        line, sizeof(line), "SAVE_WOULD,%lu\n", (unsigned long)now);
     if (length > 0 && length < (int)sizeof(line)) {
       diagWriteLine(line);
     }
@@ -1301,7 +1299,7 @@ static void gpsUpdateValidity(uint32_t now) {
 // Обрабатываем каждый принятый фронт 1PPS.
 // Первый фронт — только начальная метка; оценка появляется
 // после первого полного секундного интервала и уточняется далее.
-static void gpsProcessPps() {
+static void gpsProcessPps(uint32_t now) {
   uint32_t sequence;
   uint64_t referenceCount;
   uint32_t ppsMicros;
@@ -1318,24 +1316,28 @@ static void gpsProcessPps() {
 
   if (!gpsDataValid) {
     if (gpsCalibrationActive) {
-      diagLogReset("GPS_INVALID", millis(), sequence, sequenceGap, 0);
+      diagLogReset("GPS_INVALID", now, sequence, sequenceGap, 0);
     }
     gpsCalibrationActive = false;
     gpsCalibrationSeconds = 0;
+    diagLogPpsSnapshot(now, sequence, referenceCount, ppsMicros,
+                       wrapIsrCount, wrapRecoveredCount);
     return;
   }
 
   if (!gpsCalibrationActive || sequenceGap != 1) {
     if (gpsCalibrationActive && sequenceGap != 1) {
-      diagLogReset("PPS_SEQUENCE_GAP", millis(), sequence, sequenceGap, 0);
+      diagLogReset("PPS_SEQUENCE_GAP", now, sequence, sequenceGap, 0);
     } else {
-      diagLogReset("BASELINE", millis(), sequence, sequenceGap, 0);
+      diagLogReset("BASELINE", now, sequence, sequenceGap, 0);
     }
     gpsCalibrationActive = true;
     gpsCalibrationStartReference = referenceCount;
     gpsCalibrationLastReference = referenceCount;
     gpsCalibrationStartSequence = sequence;
     gpsCalibrationSeconds = 0;
+    diagLogPpsSnapshot(now, sequence, referenceCount, ppsMicros,
+                       wrapIsrCount, wrapRecoveredCount);
     return;
   }
 
@@ -1350,13 +1352,15 @@ static void gpsProcessPps() {
   // интервала начинаем новую базу, не включая плохой интервал.
   if (intervalTicks < minimumTicks ||
       intervalTicks > maximumTicks) {
-    diagLogReset("INTERVAL_RANGE", millis(), sequence, sequenceGap,
+    diagLogReset("INTERVAL_RANGE", now, sequence, sequenceGap,
                  (intervalTicks > 0xFFFFFFFFULL) ? 0xFFFFFFFFUL :
                                                    (uint32_t)intervalTicks);
     gpsCalibrationStartReference = referenceCount;
     gpsCalibrationLastReference = referenceCount;
     gpsCalibrationStartSequence = sequence;
     gpsCalibrationSeconds = 0;
+    diagLogPpsSnapshot(now, sequence, referenceCount, ppsMicros,
+                       wrapIsrCount, wrapRecoveredCount);
     return;
   }
 
@@ -1372,6 +1376,9 @@ static void gpsProcessPps() {
         calculateReferenceMicroHz(totalTicks, elapsedSeconds);
     gpsCalibrationSeconds = elapsedSeconds;
   }
+
+  diagLogPpsSnapshot(now, sequence, referenceCount, ppsMicros,
+                     wrapIsrCount, wrapRecoveredCount);
 }
 
 // ============================================================
@@ -1381,7 +1388,7 @@ static void gpsProcessPps() {
 void setup() {
   // USB CDC: никаких ожиданий подключения компьютера.
   Serial.begin(115200);
-  diagWriteLine("# ZeroCounter DIAG: EEPROM read-only; non-blocking PPS log\\n");
+  diagWriteLine("# ZeroCounter DIAG: EEPROM read-only; non-blocking PPS log\n");
 
   // Считываем последнюю сохранённую поправку только для того,
   // чтобы стартовое состояние совпадало со штатной прошивкой.
@@ -1494,12 +1501,9 @@ void loop() {
     lastBlinkMs = now;
   }
 
-  // GPS-калибровка выполняется по фронтам 1PPS.
-  gpsProcessPps();
-
-  // Только журналирование уже захваченного PPS-снимка.
-  // На расчёт gWorkingReferenceMicroHz эти данные не влияют.
-  diagLogPps(now);
+  // GPS-калибровка использует PPS-снимок; диагностика журналирует
+  // именно тот же снимок, не считывая и не меняя расчётное значение.
+  gpsProcessPps(now);
 
   // Первое окно после обнаружения сигнала полностью отбрасываем.
   if (measurementPending &&
