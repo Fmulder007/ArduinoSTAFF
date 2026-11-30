@@ -810,8 +810,7 @@ static void diagTrackLoop(uint32_t now) {
   gDiagLastLoopMs = now;
 }
 
-static void diagLogPpsSnapshot(uint32_t now,
-                                  uint32_t sequence,
+static void diagLogPpsSnapshot(uint32_t sequence,
                                   uint64_t referenceCount,
                                   uint32_t ppsMicros,
                                   uint32_t wrapIsrCount,
@@ -829,11 +828,9 @@ static void diagLogPpsSnapshot(uint32_t now,
     gDiagLastWrapRecoveredCount = wrapRecoveredCount;
     gDiagLastWrapTotal = (uint32_t)(referenceCount >> 16);
 
-    char line[48];
+    char line[32];
     const int length = snprintf(
-        line, sizeof(line), "B,%lu,%lu\n",
-        (unsigned long)now,
-        (unsigned long)sequence);
+        line, sizeof(line), "B,%lu\n", (unsigned long)sequence);
     if (length > 0 && length < (int)sizeof(line)) {
       diagWriteLine(line);
     }
@@ -864,20 +861,13 @@ static void diagLogPpsSnapshot(uint32_t now,
   const uint32_t wrapIsrDelta = wrapIsrCount - gDiagLastWrapIsrCount;
   const uint32_t wrapRecoveredDelta =
       wrapRecoveredCount - gDiagLastWrapRecoveredCount;
-  const uint32_t referenceHz =
-      (uint32_t)(gWorkingReferenceMicroHz / REF_FREQ_SCALE);
-  const uint32_t referenceFraction =
-      (uint32_t)(gWorkingReferenceMicroHz % REF_FREQ_SCALE);
-  const uint32_t referenceLow = (uint32_t)(referenceCount & 0xFFFFULL);
 
-  // CSV:
-  // P,uptime_ms,seq,gap,dt_us,delta_ticks,error_ticks,cal_s,gps_valid,
-  //   wrap_delta,wrap_isr,wrap_recovered,ref_low,ref_hz,ref_uHz,max_loop_ms
-  char line[160];
+  // Одна короткая строка на PPS — помещается в небольшой USB CDC буфер.
+  // P,seq,gap,dt_us,delta_ticks,error_ticks,cal_s,gps_valid,
+  //   wrap_delta,wrap_isr,wrap_recovered,max_loop_ms
+  char line[96];
   const int length = snprintf(
-      line, sizeof(line),
-      "P,%lu,%lu,%lu,%lu,%lu,%ld,%lu,%u,%lu,%lu,%lu,%lu,%lu.%06lu,%lu\n",
-      (unsigned long)now,
+      line, sizeof(line), "P,%lu,%lu,%lu,%lu,%ld,%lu,%u,%lu,%lu,%lu,%lu\n",
       (unsigned long)sequence,
       (unsigned long)sequenceGap,
       (unsigned long)deltaMicros,
@@ -888,9 +878,6 @@ static void diagLogPpsSnapshot(uint32_t now,
       (unsigned long)wrapDelta,
       (unsigned long)wrapIsrDelta,
       (unsigned long)wrapRecoveredDelta,
-      (unsigned long)referenceLow,
-      (unsigned long)referenceHz,
-      (unsigned long)referenceFraction,
       (unsigned long)gDiagMaxLoopGapMs);
 
   if (length > 0 && length < (int)sizeof(line)) {
@@ -1320,7 +1307,7 @@ static void gpsProcessPps(uint32_t now) {
     }
     gpsCalibrationActive = false;
     gpsCalibrationSeconds = 0;
-    diagLogPpsSnapshot(now, sequence, referenceCount, ppsMicros,
+    diagLogPpsSnapshot(sequence, referenceCount, ppsMicros,
                        wrapIsrCount, wrapRecoveredCount);
     return;
   }
@@ -1336,7 +1323,7 @@ static void gpsProcessPps(uint32_t now) {
     gpsCalibrationLastReference = referenceCount;
     gpsCalibrationStartSequence = sequence;
     gpsCalibrationSeconds = 0;
-    diagLogPpsSnapshot(now, sequence, referenceCount, ppsMicros,
+    diagLogPpsSnapshot(sequence, referenceCount, ppsMicros,
                        wrapIsrCount, wrapRecoveredCount);
     return;
   }
@@ -1359,7 +1346,7 @@ static void gpsProcessPps(uint32_t now) {
     gpsCalibrationLastReference = referenceCount;
     gpsCalibrationStartSequence = sequence;
     gpsCalibrationSeconds = 0;
-    diagLogPpsSnapshot(now, sequence, referenceCount, ppsMicros,
+    diagLogPpsSnapshot(sequence, referenceCount, ppsMicros,
                        wrapIsrCount, wrapRecoveredCount);
     return;
   }
@@ -1377,7 +1364,7 @@ static void gpsProcessPps(uint32_t now) {
     gpsCalibrationSeconds = elapsedSeconds;
   }
 
-  diagLogPpsSnapshot(now, sequence, referenceCount, ppsMicros,
+  diagLogPpsSnapshot(sequence, referenceCount, ppsMicros,
                      wrapIsrCount, wrapRecoveredCount);
 }
 
