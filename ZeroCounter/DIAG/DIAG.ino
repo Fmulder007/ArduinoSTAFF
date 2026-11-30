@@ -751,7 +751,6 @@ static uint32_t gDiagLastWrapRecoveredCount = 0;
 static uint32_t gDiagLastWrapTotal = 0;
 static uint32_t gDiagLastLoopMs = 0;
 static uint32_t gDiagMaxLoopGapMs = 0;
-static bool gDiagSaveCandidateReported = false;
 
 static void diagWriteLine(const char *line) {
   const size_t length = strlen(line);
@@ -794,6 +793,25 @@ static void diagLogValidity(uint32_t now) {
       gpsRmcValid ? 1u : 0u,
       (unsigned long)(now - gpsGgaLastMs),
       (unsigned long)(now - gpsRmcLastMs));
+
+  if (length > 0 && length < (int)sizeof(line)) {
+    diagWriteLine(line);
+  }
+}
+
+static void diagLogFlashSave(uint32_t now,
+                               uint32_t calibrationSeconds,
+                               int64_t correction) {
+  const uint64_t absCorrection =
+      (correction >= 0) ? (uint64_t)correction : (uint64_t)(-correction);
+  char line[80];
+  const int length = snprintf(
+      line, sizeof(line), "F,%lu,%lu,%c%lu.%06lu\n",
+      (unsigned long)now,
+      (unsigned long)calibrationSeconds,
+      (correction >= 0) ? '+' : '-',
+      (unsigned long)(absCorrection / REF_FREQ_SCALE),
+      (unsigned long)(absCorrection % REF_FREQ_SCALE));
 
   if (length > 0 && length < (int)sizeof(line)) {
     diagWriteLine(line);
@@ -939,14 +957,80 @@ static void applySavedReferenceCorrection() {
   }
 }
 
-static void gpsCheckSaveCandidate(uint32_t now) {
-  // Повторяем условия штатного сохранения, но EEPROM не записываем
-  // и измерительные счётчики не сбрасываем.
+static void resetCountersAfterFlashWrite() {
+  // На время записи Flash останавливаем счётчики и их IRQ:
+  // после перезапуска начинаем новые чистые измерительные базы.
+  gpio_set_irq_enabled(PIN_GPS_PPS, GPIO_IRQ_EDGE_RISE, false);
+
+  pwm_set_enabled(gInputSlice, false);
+  pwm_set_enabled(gReferenceSlice, false);
+  pwm_set_irq_enabled(gInputSlice, false);
+  pwm_set_irq_enabled(gReferenceSlice, false);
+  irq_set_enabled(PWM_IRQ_WRAP, false);
+
+  gInputWraps = 0;
+  gReferenceWraps = 0;
+
+  pwm_set_counter(gInputSlice, 0);
+  pwm_set_counter(gReferenceSlice, 0);
+  pwm_clear_irq(gInputSlice);
+  pwm_clear_irq(gReferenceSlice);
+
+  pwm_set_irq_enabled(gInputSlice, true);
+  pwm_set_irq_enabled(gReferenceSlice, true);
+  irq_set_enabled(PWM_IRQ_WRAP, true);
+  pwm_set_enabled(gInputSlice, true);
+  pwm_set_enabled(gReferenceSlice, true);
+
+  gpio_acknowledge_irq(PIN_GPS_PPS, GPIO_IRQ_EDGE_RISE);
+  gpio_set_irq_enabled(PIN_GPS_PPS, GPIO_IRQ_EDGE_RISE, true);
+
+  previousInputCount =
+      readExtendedCounter(gInputSlice, gInputWraps);
+  previousReferenceCount =
+      readExtendedCounter(gReferenceSlice, gReferenceWraps);
+
+  measurementPending = false;
+  measuring = false;
+  displayedFrequencyHz = 0;
+
+  lastPulseMs = millis();
+  lastDisplayMs = lastPulseMs;
+
+  // PPS-интервал, в который попала запись Flash, не используем.
+  uint32_t sequence;
+  uint64_t referenceCount;
+  uint32_t ppsMicros;
+  uint32_t wrapIsrCount;
+  uint32_t wrapRecoveredCount;
+  readGpsPpsSnapshot(sequence, referenceCount, ppsMicros,
+                     wrapIsrCount, wrapRecoveredCount);
+  gpsProcessedPpsSequence = sequence;
+
+  // Аппаратные счётчики только что сброшены штатной процедурой.
+  // Обновляем диагностическую базу, чтобы не вычитать новое значение
+  // из снимка, сделанного до намеренного обнуления.
+  gDiagPpsBaselineReady = true;
+  gDiagLastPpsSequence = sequence;
+  gDiagLastPpsReference = referenceCount;
+  gDiagLastPpsMicros = ppsMicros;
+  gDiagLastWrapIsrCount = wrapIsrCount;
+  gDiagLastWrapRecoveredCount = wrapRecoveredCount;
+  gDiagLastWrapTotal = (uint32_t)(referenceCount >> 16);
+  gpsCalibrationActive = false;
+  gpsCalibrationSeconds = 0;
+}
+
+static void gpsTrySaveCorrection(uint32_t now) {
   if (!gpsDataValid ||
-      gpsCalibrationSeconds < GPS_SAVE_MIN_SECONDS ||
-      measuring || measurementPending ||
+      gpsCalibrationSeconds < GPS_SAVE_MIN_SECONDS) {
+    return;
+  }
+
+  // EEPROM RP2040 — эмуляция во Flash. Не выполнять запись
+  // во время измерения и пока на GP7 недавно были импульсы.
+  if (measuring || measurementPending ||
       (uint32_t)(now - lastPulseMs) < GPS_SAVE_IDLE_MS) {
-    gDiagSaveCandidateReported = false;
     return;
   }
 
@@ -961,20 +1045,24 @@ static void gpsCheckSaveCandidate(uint32_t now) {
   if (absoluteDifferenceInt64(correction,
                               gSavedCorrectionMicroHz) <
       GPS_SAVE_MIN_CHANGE_UHZ) {
-    gDiagSaveCandidateReported = false;
     return;
   }
 
-  if (!gDiagSaveCandidateReported) {
-    char line[64];
-    const int length = snprintf(
-        line, sizeof(line), "SAVE_WOULD,%lu\n", (unsigned long)now);
-    if (length > 0 && length < (int)sizeof(line)) {
-      diagWriteLine(line);
-    }
-    gDiagSaveCandidateReported = true;
-  }
+  const uint32_t calibrationSecondsBeforeSave = gpsCalibrationSeconds;
+
+  EEPROM.put(EEPROM_CORRECTION_ADDR, correction);
+  EEPROM.commit();
+
+  gSavedCorrectionMicroHz = correction;
+  gHasSavedCorrectionThisBoot = true;
+  gLastSaveMs = now;
+
+  resetCountersAfterFlashWrite();
+
+  // Отметка о фактической записи выводится после штатной процедуры сброса.
+  diagLogFlashSave(now, calibrationSecondsBeforeSave, correction);
 }
+
 // ------------------------------------------------------------
 // NMEA: контрольная сумма, время UTC, дата, GGA и RMC.
 // ------------------------------------------------------------
@@ -1536,7 +1624,7 @@ void loop() {
 
   // Сохраняем поправку только после 120 секунд непрерывной GPS-калибровки,
   // при отсутствии сигнала на входе B; запись не чаще одного раза в час.
-  gpsCheckSaveCandidate(now);
+  gpsTrySaveCorrection(now);
 
   if ((uint32_t)(now - lastDisplayMs) >= DISPLAY_INTERVAL_MS) {
     lastDisplayMs += DISPLAY_INTERVAL_MS;
