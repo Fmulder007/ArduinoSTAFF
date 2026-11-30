@@ -1,6 +1,10 @@
 /*
   ZeroCounter — частотомер для Waveshare RP2040-Zero
-  Версия 0.5.0
+  Версия 0.5.1
+
+  В версии 0.5.1 добавлено:
+    - расчёт длительности измерительного окна от фактической частоты опоры;
+    - вычисление индексов медианы из размера калибровочного буфера.
 
   В версии 0.5.0 добавлено:
     - автоматическое определение частоты TCXO по GPS 1PPS без заданного номинала;
@@ -25,7 +29,7 @@
     - Частота рассчитывается по накопленным delta_B и delta_REF
       с текущей GPS-скорректированной частотой TCXO.
     - После первого обнаружения сигнала одно опорное окно
-      GATE_REF_COUNTS отбрасывается как подготовительное.
+      измерительное окно отбрасывается как подготовительное.
     - Затем фиксируются начальные показания GP7 и GP9 и начинается
       накопительное измерение. Показания обновляются на границах
       следующих опорных окон.
@@ -89,10 +93,7 @@
 #define EEPROM_SIZE              256
 #define EEPROM_REFERENCE_ADDR   0
 
-// Фиксированное окно в тиках: около 100 мс при опоре 13 МГц.
-// Фактическая частота опоры в расчёте результата берётся из GPS-калибровки.
-#define GATE_REF_COUNTS   ((uint64_t)REF_DEFAULT_HZ * GATE_MS / 1000UL)
-
+// Число тиков измерительного окна пересчитывается по рабочей частоте опоры.
 #if (PRESCALER_K < 1UL) || (PRESCALER_K > 256UL)
   #error "PRESCALER_K must be in range 1...256"
 #endif
@@ -631,11 +632,22 @@ static uint64_t gWorkingReferenceMicroHz =
     (uint64_t)REF_DEFAULT_HZ * REF_FREQ_SCALE;
 static uint64_t gSavedReferenceMicroHz =
     (uint64_t)REF_DEFAULT_HZ * REF_FREQ_SCALE;
+static uint64_t gGateReferenceCounts =
+    ((uint64_t)REF_DEFAULT_HZ * REF_FREQ_SCALE * GATE_MS +
+     500000000ULL) / 1000000000ULL;
 
 // Номер PPS при запуске и при последней записи в текущем сеансе.
 static uint32_t gGpsPpsSequenceAtBoot = 0;
 static uint32_t gGpsPpsSequenceAtLastSave = 0;
 static bool gHasSavedReferenceThisSession = false;
+
+// Длительность окна остаётся GATE_MS миллисекунд при любой частоте TCXO.
+// Вычисление выполняется только при изменении рабочей частоты опоры.
+static void updateGateReferenceCounts() {
+  gGateReferenceCounts =
+      (gWorkingReferenceMicroHz * GATE_MS + 500000000ULL) /
+      1000000000ULL;
+}
 
 // Состояние GPS-приёмника и NMEA.
 static char gpsLine[128];
@@ -742,9 +754,19 @@ static void addGpsCalibrationSample(uint32_t intervalTicks) {
 
   // Медиана 600 значений — среднее двух центральных элементов.
   // Храним её удвоенной, чтобы не терять половину герца.
-  const uint64_t medianTwice =
-      (uint64_t)gpsCalibrationSortBuffer[299] +
-      (uint64_t)gpsCalibrationSortBuffer[300];
+  const uint16_t medianCenter = GPS_CALIBRATION_BUFFER_SIZE / 2U;
+  uint64_t medianTwice;
+
+  if ((GPS_CALIBRATION_BUFFER_SIZE & 1U) == 0) {
+    // Для чётного размера медиана — среднее двух центральных элементов.
+    medianTwice =
+        (uint64_t)gpsCalibrationSortBuffer[medianCenter - 1U] +
+        (uint64_t)gpsCalibrationSortBuffer[medianCenter];
+  } else {
+    // Для нечётного размера медиана совпадает с центральным элементом.
+    medianTwice =
+        (uint64_t)gpsCalibrationSortBuffer[medianCenter] * 2ULL;
+  }
   const uint64_t rejectDistanceTwice =
       (uint64_t)GPS_MEDIAN_REJECT_HZ * 2ULL;
 
@@ -771,6 +793,7 @@ static void addGpsCalibrationSample(uint32_t intervalTicks) {
     gWorkingReferenceMicroHz =
         (acceptedTicksSum * REF_FREQ_SCALE + acceptedCount / 2U) /
         acceptedCount;
+    updateGateReferenceCounts();
   }
 }
 
@@ -802,6 +825,7 @@ static void applySavedReference() {
 
   gSavedReferenceMicroHz = savedReferenceMicroHz;
   gWorkingReferenceMicroHz = savedReferenceMicroHz;
+  updateGateReferenceCounts();
 }
 
 static void resetCountersAfterFlashWrite() {
@@ -1359,7 +1383,7 @@ void loop() {
 
   // Первое окно после обнаружения сигнала полностью отбрасываем.
   if (measurementPending &&
-      referenceNow - measurementPendingReference >= GATE_REF_COUNTS) {
+      referenceNow - measurementPendingReference >= gGateReferenceCounts) {
     measurementStartInput = inputNow;
     measurementStartReference = referenceNow;
     lastUpdateReference = referenceNow;
@@ -1369,7 +1393,7 @@ void loop() {
 
   // Накопительное измерение с текущей GPS-коррекцией опоры.
   if (measuring) {
-    if (referenceNow - lastUpdateReference >= GATE_REF_COUNTS) {
+    if (referenceNow - lastUpdateReference >= gGateReferenceCounts) {
       const uint64_t deltaInput =
           inputNow - measurementStartInput;
 
