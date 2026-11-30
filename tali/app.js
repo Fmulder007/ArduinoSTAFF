@@ -318,6 +318,7 @@
     }
 
     const context = new AudioContextClass();
+    let mediaSourceCreated = false;
     try {
       const raw = window.TALI_AUDIO_SETTINGS || {};
       const settings = raw.radio && typeof raw.radio === 'object' ? raw.radio : {};
@@ -402,6 +403,7 @@
 
       // MediaElementAudioSourceNode создаётся только один раз для этого video.
       const source = context.createMediaElementSource(el.video);
+      mediaSourceCreated = true;
       source.connect(dryGain);
       const graph = {
         context,
@@ -418,8 +420,9 @@
       graph.radioConnected = true;
       return graph;
     } catch (error) {
-      // Если MediaElementSource ещё не создан, исходное воспроизведение не затронуто.
-      context.close().catch(() => {});
+      // После создания MediaElementSource контекст не закрываем:
+      // прямая ветка уже подключена и сохраняет обычный звук.
+      if (!mediaSourceCreated) context.close().catch(() => {});
       throw error;
     }
   }
