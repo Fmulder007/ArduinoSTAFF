@@ -752,8 +752,8 @@ static void addGpsCalibrationSample(uint32_t intervalTicks) {
          sizeof(gpsCalibrationSamples));
   sortGpsCalibrationSamples();
 
-  // Медиана 600 значений — среднее двух центральных элементов.
-  // Храним её удвоенной, чтобы не терять половину герца.
+  // Медиана определяется по размеру буфера.
+  // Храним её удвоенной, чтобы не терять половину тика.
   const uint16_t medianCenter = GPS_CALIBRATION_BUFFER_SIZE / 2U;
   uint64_t medianTwice;
 
