@@ -36,7 +36,7 @@
 
 ### Поля строки P
 
-`P,seq,gap,dt_us,delta_ticks,error_ticks,cal_s,gps_valid,wrap_delta,wrap_isr,wrap_recovered,ref_low,ref_hz,ref_uHz,max_loop_ms`
+`P,uptime_ms,seq,gap,dt_us,delta_ticks,error_ticks,cal_s,gps_valid,wrap_delta,wrap_isr,wrap_recovered,ref_low,ref_hz,ref_uHz,max_loop_ms`
 
 - `seq` — счётчик фронтов PPS, принятых ISR RP2040.
 - `gap` — сколько PPS-событий накопилось с предыдущей обработанной записи.
