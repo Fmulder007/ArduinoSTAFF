@@ -247,6 +247,11 @@ h2 { margin: 0; font-size: 19px; }
   cursor: pointer;
 }
 .player-control-button:hover, .player-download:hover { background: rgba(70, 82, 96, .8); }
+.player-control-button.is-active {
+  border-color: rgba(255, 207, 112, .95);
+  background: rgba(156, 100, 24, .88);
+  color: #fff3d4;
+}
 .player-control-button:disabled { cursor: not-allowed; opacity: .38; }
 .player-control-button:focus-visible, .player-download:focus-visible, .player-seek:focus-visible, .player-volume:focus-visible {
   outline: 2px solid #fff;
