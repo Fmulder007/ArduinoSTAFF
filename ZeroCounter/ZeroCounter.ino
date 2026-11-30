@@ -795,7 +795,7 @@ static void addGpsCalibrationSample(uint32_t intervalTicks) {
 
   if (acceptedCount > 0) {
     // Среднее оставшихся образцов с округлением до ближайшего микроГц.
-    // 600 * 40,000,000 * 1,000,000 укладывается в uint64_t.
+    // GPS_CALIBRATION_BUFFER_SIZE * 40,000,000 * 1,000,000 укладывается в uint64_t.
     gWorkingReferenceMicroHz =
         (acceptedTicksSum * REF_FREQ_SCALE + acceptedCount / 2U) /
         acceptedCount;
