@@ -24,9 +24,9 @@ window.TALI_AUDIO_SETTINGS = {
     // Мягкая компрессия динамики.
     compressor: {
       enabled: true,
-      thresholdDb: -24,
+      thresholdDb: -27,
       kneeDb: 18,
-      ratio: 2,
+      ratio: 2.5,
       attackSeconds: 0.006,
       releaseSeconds: 0.22
     },
