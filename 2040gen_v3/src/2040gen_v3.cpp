@@ -117,7 +117,7 @@ static volatile bool dds_core1_paused = false;
 
 // По умолчанию используется исходный MASH 1-1.
 // Настройка из пользовательского заголовка заменяет этот обработчик до setup().
-static DdsV3MashState dds_mash_state = { 0u, 0u, 0u, 1u, 0u, 0u };
+static DdsV3MashState dds_mash_state = { 0u, 0u, 0u, 0x7FFFFFFFu, 0u, 0u };
 static bool dds_mash_enabled = true;
 static DdsV3DitherSource dds_dither_source = nullptr;
 static int8_t dds_mash_min_corr = -1;
@@ -171,7 +171,7 @@ void __not_in_flash_func(dds_poll)(void) {
     static uint32_t l_step = 0;
     static uint32_t poll_cnt = 0;
     static volatile uint32_t* div_reg = nullptr;
-if (div_reg == nullptr) {    
+    if (div_reg == nullptr) {    
         div_reg = &clocks_hw->clk[dds_clk_idx].div;    
     }    
     
