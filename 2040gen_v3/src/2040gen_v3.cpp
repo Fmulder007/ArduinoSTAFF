@@ -201,7 +201,7 @@ void __not_in_flash_func(dds_poll)(void) {
     const int32_t corr =
         dds_v3_mash_11_tick(&dds_mash_state, l_step, phase_dither);
 
-    // Для MASH + PRBS corr находится в пределах -2..+3;
+    // Для MASH + PRBS corr находится в пределах -2..+2;
     // планировщик оставляет запас в DIV под эти поправки.
     int32_t div = (int32_t)l_div_q8 + corr;  
     if (div < 512) div = 512;         // дробь при int<2 запрещена  
