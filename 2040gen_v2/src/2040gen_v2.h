@@ -16,7 +16,7 @@
 // При необходимости переопределяется до подключения библиотеки
 // или через build_flags.
 #ifndef RP2040GEN_XOSC_HZ
-#define RP2040GEN_XOSC_HZ 12000235UL
+#define RP2040GEN_XOSC_HZ 12000183UL
 #endif
 
 class class_2040_gen_v2 {

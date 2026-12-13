@@ -55,7 +55,7 @@
 
 #define DDS_VCO_MIN_HZ      400000000ULL
 #define DDS_VCO_MAX_HZ      3500000000ULL
-#define DDS_PLL_OUT_MAX     750000000ULL
+#define DDS_PLL_OUT_MAX     752000000ULL
 #define DDS_CLEAN_ERR_HZ    10
 #define DDS_MAX_FREQUENCIES 10
 #define DDS_MAX_PLL_GROUPS  10
@@ -374,7 +374,7 @@ DdsPlan dds_find_nearest(uint32_t freq_hz) {
                         uint64_t dq8 = cand[c];      
                         if (dq8 < 256 || dq8 > 0xFFFFFFULL) continue;      
                         if ((dq8 & 0xFFu) && dq8 < 512) continue; // дробь при int<2  
-                        // Гейт на малый делитель: при D<D_min один LSB frac    
+                        /*// Гейт на малый делитель: при D<D_min один LSB frac    
                         // = f/(256*D) слишком велик для FSK. Адаптивно:    
                         // если pll_out_max/f < 16 (ВЧ, ~47+ МГц), порог    
                         // опускается до физически достижимого D_max —    
@@ -382,7 +382,21 @@ DdsPlan dds_find_nearest(uint32_t freq_hz) {
                         uint32_t d_min = (uint32_t)(DDS_PLL_OUT_MAX / f);    
                         if (d_min > 16) d_min = 16;    
                         if (d_min < 2)  d_min = 2;    
-                        if (dq8 < d_min * 256u) continue;    
+                        if (dq8 < d_min * 256u) continue;    */
+						// Адаптивный порог минимального делителя.
+// На ВЧ (> ~40 МГц) жёсткий порог 16 убивает все хорошие решения,
+// поэтому разрешаем меньшие делители. Для низких частот оставляем
+// защиту от слишком крупного шага LSB (важно для FSK).
+uint32_t d_min;
+if (f >= 40000000u) {
+    // ВЧ: разрешаем всё, что физически достижимо (минимум 2)
+    d_min = 2;
+} else {
+    d_min = (uint32_t)(DDS_PLL_OUT_MAX / f);
+    if (d_min > 16) d_min = 16;
+    if (d_min < 2)  d_min = 2;
+}
+if (dq8 < d_min * 256u) continue;
                         // Эффективный делитель с дизером: dq8 + step/65536.  
                         // Дизер только добавляет (carry -> +1 LSB), поэтому  
                         // при rem<0 притянуть вниз нельзя — step=0.  
