@@ -24,13 +24,20 @@ public:
     // Выбор физического выхода: 0=GP21, 1=GP23, 2=GP24, 3=GP25.
     bool out(uint8_t output_index);
 
-    // Предварительный расчёт списка из 1..10 частот.
-    bool setFrequency(const uint32_t* frequencies_hz, uint8_t count);
+    // Предварительный расчёт массива из 1..10 частот; количество определяется автоматически.
+    template <size_t N>
+    bool setFrequency(const uint32_t (&frequencies_hz)[N]) {
+        if (N == 0 || N > 10) return false;
+        return setFrequencyImpl(frequencies_hz, static_cast<uint8_t>(N));
+    }
 
     // Включить частоту по исходному индексу массива.
     // Повторный вызов переключает частоту без повторного расчёта.
     bool start(uint8_t index);
     void stop();
+
+private:
+    bool setFrequencyImpl(const uint32_t* frequencies_hz, uint8_t count);
 };
 
 extern class_2040_gen_v2 i2040gen_v2;
