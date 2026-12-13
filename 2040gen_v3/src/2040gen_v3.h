@@ -73,7 +73,7 @@ static inline uint8_t prbs31_next(DdsV3MashState* state) {
 }
 
 #if DDS_DITHER_EN == 2
-// Первая разность PRBS: b[n] - b[n-1]. Среднее за полный период равно нулю.
+// Первая разность PRBS: b[n] - b[n-1].
 static inline int32_t prbs_dither(DdsV3MashState* state) {
     const int32_t bit = (int32_t)prbs31_next(state);
     const int32_t diff = bit - (int32_t)state->prbs_prev1;
