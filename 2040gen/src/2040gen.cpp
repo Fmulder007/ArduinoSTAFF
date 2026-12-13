@@ -585,17 +585,18 @@ static bool dds_apply_frequency(uint32_t frequency_hz, uint8_t output_idx) {
     dds_dither_reset = true;
     dds_tone_changed = true;
 
+    // clock_configure() настраивает канал; явно оставляем его выключенным.
+    hw_clear_bits(
+        &clocks_hw->clk[dds_clk_idx].ctrl,
+        CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS
+    );
+
     if (output_changed) {
         gpio_set_function(dds_pin, GPIO_FUNC_GPCK);
     }
 
     dds_configured = true;
-    dds_running = true;
-    hw_set_bits(
-        &clocks_hw->clk[dds_clk_idx].ctrl,
-        CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS
-    );
-
+    dds_running = false;
     return true;
 }
 
@@ -616,6 +617,16 @@ bool RP2040Gen::setFrequency(uint32_t frequency_hz, uint8_t output_idx) {
 
     if (output_idx > 3) return false;
     if (!dds_inited && !dds_init()) return false;
+
+    // Новая частота только настраивается. Перед расчётом выключаем
+    // предыдущую генерацию и до явного start() больше её не включаем.
+    if (dds_output_selected) {
+        hw_clear_bits(
+            &clocks_hw->clk[dds_clk_idx].ctrl,
+            CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS
+        );
+    }
+    dds_running = false;
 
     return dds_apply_frequency(frequency_hz, output_idx);
 }
