@@ -772,9 +772,9 @@ static bool dds_build_plan(const uint32_t* frequencies, uint8_t count) {
 // Публичный интерфейс
 // ---------------------------------------------------------------------------
 
-RP2040Gen gen2040_v2;
+class_2040_gen_v2 i2040gen_v2;
 
-bool RP2040Gen::out(uint8_t output_idx) {
+bool class_2040_gen_v2::out(uint8_t output_idx) {
     uint8_t new_pin;
     clock_handle_t new_clk_idx;
     if (!dds_output_for_index(output_idx, &new_pin, &new_clk_idx)) return false;
@@ -792,14 +792,14 @@ bool RP2040Gen::out(uint8_t output_idx) {
     return true;
 }
 
-bool RP2040Gen::setFrequency(const uint32_t* frequencies_hz, uint8_t count) {
+bool class_2040_gen_v2::setFrequency(const uint32_t* frequencies_hz, uint8_t count) {
     stop();
     if (!dds_output_selected) return false;
     if (!dds_inited && !dds_init()) return false;
     return dds_build_plan(frequencies_hz, count);
 }
 
-bool RP2040Gen::start(uint8_t index) {
+bool class_2040_gen_v2::start(uint8_t index) {
     if (!dds_plan_ready || index >= dds_tone_count || !dds_output_selected)
         return false;
 
@@ -861,7 +861,7 @@ bool RP2040Gen::start(uint8_t index) {
     return true;
 }
 
-void RP2040Gen::stop() {
+void class_2040_gen_v2::stop() {
     if (!dds_output_selected || !dds_running) return;
     hw_clear_bits(&clocks_hw->clk[dds_clk_idx].ctrl,
                   CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS);
