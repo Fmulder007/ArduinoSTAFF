@@ -13,9 +13,9 @@ const uint32_t frequencies[] = {
 };
 
 void setup() {
-    gen2040_v2.out(0);
+    i2040gen_v2.out(0);
 
-    if (!gen2040_v2.setFrequency(
+    if (!i2040gen_v2.setFrequency(
             frequencies,
             sizeof(frequencies) / sizeof(frequencies[0]))) {
         while (true) {
@@ -23,15 +23,15 @@ void setup() {
         }
     }
 
-    gen2040_v2.start(0);
+    i2040gen_v2.start(0);
 }
 
 void loop() {
     for (uint8_t i = 0; i < sizeof(frequencies) / sizeof(frequencies[0]); ++i) {
-        gen2040_v2.start(i);
+        i2040gen_v2.start(i);
         delay(1000);
     }
 
-    gen2040_v2.stop();
+    i2040gen_v2.stop();
     delay(500);
 }
