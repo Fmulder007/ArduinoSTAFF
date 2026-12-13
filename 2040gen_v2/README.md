@@ -29,33 +29,33 @@ const uint32_t frequencies[] = {
 };
 
 void setup() {
-    gen2040_v2.out(0);                         // GP21 / GPOUT0
+    i2040gen_v2.out(0);                         // GP21 / GPOUT0
 
-    if (!gen2040_v2.setFrequency(
+    if (!i2040gen_v2.setFrequency(
             frequencies,
             sizeof(frequencies) / sizeof(frequencies[0]))) {
         while (true) delay(1000);
     }
 
-    gen2040_v2.start(0);                       // первая частота
+    i2040gen_v2.start(0);                       // первая частота
 }
 
 void loop() {
-    gen2040_v2.start(1);
+    i2040gen_v2.start(1);
     delay(1000);
 
-    gen2040_v2.start(2);
+    i2040gen_v2.start(2);
     delay(1000);
 
-    gen2040_v2.start(3);
+    i2040gen_v2.start(3);
     delay(1000);
 
-    gen2040_v2.start(4);
+    i2040gen_v2.start(4);
     delay(1000);
 
-    gen2040_v2.stop();
+    i2040gen_v2.stop();
     delay(500);
-    gen2040_v2.start(0);
+    i2040gen_v2.start(0);
 }
 ```
 
