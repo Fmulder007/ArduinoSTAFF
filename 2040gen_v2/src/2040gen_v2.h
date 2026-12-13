@@ -11,10 +11,21 @@
 
 #include <Arduino.h>
 
+// По умолчанию MASH-дизеринг включён. Для отключения задайте
+// DDS_DITHER_EN = 0 в скетче до подключения этого заголовка.
+#if defined(DDS_DITHER_EN)
+extern "C" {
+const volatile bool dds_v2_dither_enabled = (DDS_DITHER_EN != 0);
+}
+#else
+extern "C" {
+extern const volatile bool dds_v2_dither_enabled;
+}
+#endif
+
 // Частота кварцевого генератора RP2040 в герцах.
 // Значение по умолчанию задаёт опорную частоту для расчётов.
-// При необходимости переопределяется до подключения библиотеки
-// или через build_flags.
+// Переопределяется через build_flags для всех единиц трансляции.
 #ifndef RP2040GEN_XOSC_HZ
 #define RP2040GEN_XOSC_HZ 12000183UL
 #endif
