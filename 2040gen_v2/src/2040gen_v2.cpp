@@ -688,11 +688,12 @@ static bool dds_build_plan(const uint32_t* frequencies, uint8_t count) {
     }
 
     bool assigned[DDS_MAX_FREQUENCIES] = { false };
+    uint8_t assigned_count = 0;
     memset(dds_tones, 0, sizeof(dds_tones));
     memset(dds_groups, 0, sizeof(dds_groups));
     dds_group_count = 0;
 
-    while (dds_group_count < count) {
+    while (assigned_count < count) {
         int best_candidate = -1;
         uint8_t best_covered = 0;
         uint64_t best_worst = UINT64_MAX;
@@ -726,6 +727,7 @@ static bool dds_build_plan(const uint32_t* frequencies, uint8_t count) {
         if (best_candidate < 0) return false;
 
         const uint8_t group = dds_group_count;
+        const uint8_t assigned_before = assigned_count;
         dds_groups[group].pll = candidates[best_candidate];
         dds_groups[group].valid = true;
 
@@ -737,7 +739,11 @@ static bool dds_build_plan(const uint32_t* frequencies, uint8_t count) {
             dds_tones[i].plan = p;
             dds_tones[i].group = group;
             assigned[i] = true;
+            ++assigned_count;
         }
+
+        // Выбранная PLL обязана распределить хотя бы одну новую частоту.
+        if (assigned_count == assigned_before) return false;
         ++dds_group_count;
     }
 
