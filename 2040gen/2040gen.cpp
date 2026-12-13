@@ -92,7 +92,6 @@ static volatile uint32_t dds_target_step = 0;
 static volatile bool dds_tone_changed = false;
 static volatile bool dds_dither_reset = false;
 
-static volatile uint32_t dds_actual_hz = 0;
 
 // Сигналы для безопасной остановки Core 1 во время перестройки PLL_SYS.
 static volatile bool dds_core1_ready = false;
@@ -569,7 +568,6 @@ static bool dds_apply_frequency(uint32_t frequency_hz) {
 
     gpio_set_function(dds_pin, GPIO_FUNC_GPCK);
 
-    dds_actual_hz = (uint32_t)(carrier_hz + 0.5);
     dds_running = true;
     clocks_hw->clk[dds_clk_idx].ctrl |= CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS;
 
@@ -581,6 +579,10 @@ static bool dds_apply_frequency(uint32_t frequency_hz) {
 // ---------------------------------------------------------------------------
 
 RP2040Gen gen2040;
+
+bool RP2040Gen::setFrequency(uint32_t frequency_hz) {
+    return setFrequency(frequency_hz, dds_inited ? dds_pin : 21);
+}
 
 bool RP2040Gen::setFrequency(uint32_t frequency_hz, uint8_t pin) {
     if (frequency_hz < DDS_FREQ_MIN_HZ || frequency_hz > DDS_FREQ_MAX_HZ) {
@@ -602,10 +604,4 @@ void RP2040Gen::stop() {
     dds_running = false;
 }
 
-uint32_t RP2040Gen::actualFrequency() const {
-    return dds_actual_hz;
-}
 
-bool RP2040Gen::isRunning() const {
-    return dds_running;
-}
