@@ -17,7 +17,7 @@ V2 развивается независимо. Исходная библиот�
 
 ## Настройки Arduino IDE
 
-Для сборки используйте ядро **Raspberry Pi Pico/RP2040 (Arduino-Pico) от Earle F. Philhower**, версия **3.6.2**.
+Для сборки используйте ядро **Raspberry Pi Pico/RP2040 (Arduino-Pico) от Earle F. Philhower**, версия **6.3.2**.
 
 В Arduino IDE выберите плату **Waveshare RP2040 Zero**, затем установите следующие параметры в меню **Инструменты**:
 
