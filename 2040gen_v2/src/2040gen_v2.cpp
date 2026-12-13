@@ -20,7 +20,6 @@
 
 #include <math.h>
 #include <limits.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "pico/stdlib.h"
@@ -94,10 +93,6 @@ static uint8_t dds_tone_count = 0;
 static uint8_t dds_group_count = 0;
 static int8_t dds_active_group = -1;
 static bool dds_plan_ready = false;
-
-static double calibrated_xosc_hz(void) {
-    return (double)DDS_XOSC_HZ;
-}
 
 // ---------------------------------------------------------------------------
 // Состояние генератора
