@@ -60,11 +60,7 @@ const uint32_t frequencies[] = {
 void setup() {
     i2040gen_v2.out(0);                         // GP21 / GPOUT0
 
-    if (!i2040gen_v2.setFrequency(
-            frequencies,
-            sizeof(frequencies) / sizeof(frequencies[0]))) {
-        while (true) delay(1000);
-    }
+    i2040gen_v2.setFrequency(frequencies);
 
     i2040gen_v2.start(0);                       // первая частота
 }
@@ -92,7 +88,7 @@ void loop() {
 
 - `out(index)` — выбирает физический выход. Индексы: 0=GP21,
   1=GP23, 2=GP24, 3=GP25.
-- `setFrequency(array, count)` — рассчитывает список частот заранее.
+- `setFrequency(array)` — рассчитывает список частот заранее; количество элементов обычного массива определяется автоматически.
   Допускается от 1 до 10 частот. Порядок массива сохраняется.
 - `start(index)` — включает выход на частоте с указанным исходным
   индексом. Повторный вызов переключает частоту.
