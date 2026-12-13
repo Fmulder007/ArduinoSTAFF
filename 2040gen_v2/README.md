@@ -15,6 +15,35 @@ V2 развивается независимо. Исходная библиот�
 меняются только делитель и параметр MASH. При переходе в другую группу
 перенастраивается PLL_USB, поэтому такое переключение заметно медленнее.
 
+## Настройки Arduino IDE
+
+Для сборки используйте ядро **Raspberry Pi Pico/RP2040 (Arduino-Pico) от Earle F. Philhower**, версия **3.6.2**.
+
+В Arduino IDE выберите плату **Waveshare RP2040 Zero**, затем установите следующие параметры в меню **Инструменты**:
+
+| Параметр | Значение |
+|---|---|
+| Board | Waveshare RP2040 Zero |
+| Flash Size | 2MB |
+| CPU Speed | 125 MHz |
+| Optimize | Small (-Os) |
+| Operating System | None |
+| CPU Frequency Profile | Disabled |
+| RTTI | Disabled |
+| Stack Protection | Disabled |
+| Exceptions | Disabled |
+| Debug Port | Disabled |
+| Debug Level | None |
+| USB Stack | Pico SDK |
+| IP/Bluetooth Stack | IPv4 only |
+| Upload Method | Default |
+
+Эти параметры соответствуют конфигурации FQBN, использованной для Waveshare RP2040 Zero:
+
+`rp2040:rp2040:waveshare_rp2040_zero:flash=2097152_0,freq=125,opt=Small,os=none,profile=Disabled,rtti=Disabled,stackprotect=Disabled,exceptions=Disabled,dbgport=Disabled,dbglvl=None,usbstack=picosdk,ipbtstack=ipv4only,uploadmethod=default`
+
+Если названия пунктов в вашей версии Arduino IDE немного отличаются, ориентируйтесь на значения параметров FQBN. Для этой конфигурации требуется именно ядро **Arduino-Pico от Earle Philhower**, а не Arduino Mbed.
+
 ## Пример
 
 ```cpp
