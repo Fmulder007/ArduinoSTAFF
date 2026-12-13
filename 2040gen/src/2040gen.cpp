@@ -566,15 +566,20 @@ static bool dds_apply_frequency(uint32_t frequency_hz, uint8_t output_idx) {
     dds_output_idx = output_idx;
     dds_output_selected = true;
 
-    clock_configure(
-        dds_clk_idx,
-        0,
-        CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,
-        pll_out_hz,
-        (uint32_t)lrint(carrier_hz)
+    // clock_configure() включает GPOUT внутри себя. Здесь настраиваем
+    // AUXSRC и DIV напрямую, не поднимая ENABLE ни на один момент.
+    hw_clear_bits(
+        &clocks_hw->clk[dds_clk_idx].ctrl,
+        CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS
     );
-
     clocks_hw->clk[dds_clk_idx].div = plan.pll.gpout_div_q8;
+    hw_write_masked(
+        &clocks_hw->clk[dds_clk_idx].ctrl,
+        CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB
+            << CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_LSB,
+        CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_BITS
+    );
+    clock_set_reported_hz(dds_clk_idx, (uint32_t)lrint(carrier_hz));
 
     dds_target_div_q8 = plan.pll.gpout_div_q8;
 #if DDS_DITHER_EN
@@ -585,12 +590,7 @@ static bool dds_apply_frequency(uint32_t frequency_hz, uint8_t output_idx) {
     dds_dither_reset = true;
     dds_tone_changed = true;
 
-    // clock_configure() настраивает канал; явно оставляем его выключенным.
-    hw_clear_bits(
-        &clocks_hw->clk[dds_clk_idx].ctrl,
-        CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS
-    );
-
+    // ENABLE всё ещё сброшен; физический сигнал появится только в start().
     if (output_changed) {
         gpio_set_function(dds_pin, GPIO_FUNC_GPCK);
     }
