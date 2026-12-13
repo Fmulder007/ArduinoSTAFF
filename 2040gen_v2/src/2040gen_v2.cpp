@@ -32,11 +32,16 @@
 #include "hardware/structs/ssi.h"
 #include "hardware/sync.h"
 
+// Настройка дизеринга может задаваться в пользовательском скетче до include.
+#ifndef DDS_DITHER_EN
+extern "C" {
+const volatile bool dds_v2_dither_enabled __attribute__((weak)) = true;
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Параметры, сохранённые из vfo_1tone
 // ---------------------------------------------------------------------------
-
-#define DDS_DITHER_EN       1
 
 #define DDS_XOSC_HZ         RP2040GEN_XOSC_HZ
 #define DDS_SYS_HZ          192000000u
@@ -436,9 +441,7 @@ static DdsPlan dds_plan_on_pll(uint32_t freq_hz, const DdsPllConfig* pll) {
             step = 0;
         }
 
-#if !DDS_DITHER_EN
-        step = 0;
-#endif
+        if (!dds_v2_dither_enabled) step = 0;
 
         // Все ограничения делителя проверяются после нормализации dq8.
         if (dq8 < min_div_q8 || dq8 > 0xFFFFFFULL) continue;
@@ -822,11 +825,8 @@ bool class_2040_gen_v2::start(uint8_t index) {
     }
 
     dds_target_div_q8 = tone.plan.pll.gpout_div_q8;
-#if DDS_DITHER_EN
-    dds_target_step = tone.plan.pll.dither_step;
-#else
-    dds_target_step = 0;
-#endif
+    dds_target_step = dds_v2_dither_enabled
+        ? tone.plan.pll.dither_step : 0;
     dds_tone_changed = true;
 
     const double carrier_hz =
