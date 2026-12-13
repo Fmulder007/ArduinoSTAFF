@@ -145,15 +145,13 @@ void __not_in_flash_func(dds_poll)(void) {
                 l_acc1 = 0; l_acc2 = 0; l_carry2_prv = 0;    
                 dds_dither_reset = false;    
             }    
+            if (!l_step) *div_reg = l_div_q8;    
             dds_tone_changed = false;    
         }    
     }    
     poll_cnt++;    
     
-    if (!l_step) {                    // CLEAN-тон: делитель статичен    
-        *div_reg = l_div_q8;    
-        return;    
-    }    
+    if (!l_step) return;               // CLEAN-тон: DIV уже записан при смене настройки    
     
     // MASH-1-1: вторая ступень интегрирует остаток первой  
     uint32_t carry1 = __builtin_add_overflow(l_acc1, l_step, &l_acc1) ? 1u : 0u;  
