@@ -23,15 +23,14 @@ class RP2040Gen {
 public:
     // Первый вызов сам инициализирует тактирование и запускает генератор.
     // По умолчанию выход GP21; доступны GP21, GP23, GP24 и GP25.
-    bool setFrequency(uint32_t frequency_hz, uint8_t pin = 21);
+    // Первый вызов запускает генератор на GP21.
+    // Для другого выхода можно один раз передать GP23, GP24 или GP25.
+    // Последующие вызовы без pin сохраняют выбранный выход.
+    bool setFrequency(uint32_t frequency_hz);
+    bool setFrequency(uint32_t frequency_hz, uint8_t pin);
 
     // Выключить выход. Настройка тактовых доменов RP2040 остаётся активной.
     void stop();
-
-    // Расчётная фактическая частота последней установки, Гц.
-    uint32_t actualFrequency() const;
-
-    bool isRunning() const;
 };
 
 extern RP2040Gen gen2040;
