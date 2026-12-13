@@ -18,7 +18,7 @@ V2 развивается независимо. Исходная библиот�
 ## Пример
 
 ```cpp
-#include "2040gen.h"
+#include "2040gen_v2.h"
 
 const uint32_t frequencies[] = {
     7000000UL,
