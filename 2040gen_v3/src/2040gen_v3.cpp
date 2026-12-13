@@ -117,7 +117,8 @@ static volatile bool dds_core1_paused = false;
 
 // По умолчанию используется исходный MASH 1-1.
 // Настройка из пользовательского заголовка заменяет этот обработчик до setup().
-static DdsV3MashState dds_mash_state = { 0u, 0u, 0u, 0x7FFFFFFFu, 0u, 0u };
+// prev1/prev2 соответствуют двум битам PRBS перед seed 0x7FFFFFFF.
+static DdsV3MashState dds_mash_state = { 0u, 0u, 0u, 0x7FFFFFFFu, 1u, 1u };
 static bool dds_mash_enabled = true;
 static DdsV3DitherSource dds_dither_source = nullptr;
 static int8_t dds_mash_min_corr = -1;
