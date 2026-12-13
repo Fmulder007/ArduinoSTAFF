@@ -1,5 +1,5 @@
 /*
- * 2040gen.cpp — изолированный односигнальный генератор RP2040.
+ * 2040gen.cpp — многочастотный генератор RP2040 с предварительным расчётом PLL-групп.
  *
  * Основа:
  * RU0AOG, RP2040_Climate_Beacon/src/vfo/vfo_1tone.cpp
@@ -8,6 +8,7 @@
  * Изменено 2026-12-13:
  * - оставлен PLL_USB -> GPOUT и исходный MASH-1-1;
  * - оставлен исходный поиск PLL/GPOUT-параметров;
+ * - добавлены предварительный расчёт до 10 частот и распределение по PLL-группам;
  * - удалены VFO, FSK, Serial-диагностика и внешние core_sync/LED-зависимости;
  * - Core 1 обслуживается слабой loop1() от библиотеки;
  * - парковка Core 1 для перенастройки PLL реализована внутри библиотеки.
@@ -56,6 +57,9 @@
 #define DDS_VCO_MAX_HZ      3500000000ULL
 #define DDS_PLL_OUT_MAX     750000000ULL
 #define DDS_CLEAN_ERR_HZ    10
+#define DDS_MAX_FREQUENCIES 10
+#define DDS_MAX_PLL_GROUPS  10
+#define DDS_MAX_CANDIDATES  19
 
 struct DdsPllConfig {
     uint32_t refdiv;
@@ -74,6 +78,23 @@ struct DdsPlan {
     bool valid;
 };
 
+struct DdsTone {
+    DdsPlan plan;
+    uint8_t group;
+};
+
+struct DdsGroup {
+    DdsPllConfig pll;
+    bool valid;
+};
+
+static DdsTone dds_tones[DDS_MAX_FREQUENCIES];
+static DdsGroup dds_groups[DDS_MAX_PLL_GROUPS];
+static uint8_t dds_tone_count = 0;
+static uint8_t dds_group_count = 0;
+static int8_t dds_active_group = -1;
+static bool dds_plan_ready = false;
+
 static double calibrated_xosc_hz(void) {
     return (double)DDS_XOSC_HZ;
 }
@@ -85,10 +106,9 @@ static double calibrated_xosc_hz(void) {
 static volatile bool dds_inited = false;
 static volatile bool dds_running = false;
 static uint8_t dds_pin = 21;
-static uint8_t dds_output_idx = 0;
 static clock_handle_t dds_clk_idx = clk_gpout0;
-static volatile bool dds_configured = false;
 static bool dds_output_selected = false;
+static bool dds_gpio_muxed = false;
 
 static volatile uint32_t dds_target_div_q8 = 256;
 static volatile uint32_t dds_target_step = 0;
@@ -185,6 +205,19 @@ static bool wait_core1_flag(volatile bool* flag, bool expected, uint32_t timeout
         tight_loop_contents();
     }
     return true;
+}
+
+static bool dds_pause_core1(void) {
+    if (!dds_core1_ready) return false;
+    dds_core1_pause_request = true;
+    if (wait_core1_flag(&dds_core1_paused, true, 250000u)) return true;
+    dds_core1_pause_request = false;
+    return false;
+}
+
+static void dds_resume_core1(void) {
+    dds_core1_pause_request = false;
+    wait_core1_flag(&dds_core1_paused, false, 250000u);
 }
 
 // ---------------------------------------------------------------------------
@@ -528,127 +561,309 @@ static bool dds_init(void) {
     return wait_core1_flag(&dds_core1_paused, false, 250000u);
 }
 
+
 // ---------------------------------------------------------------------------
-// Применение одной частоты
+// Оценка частоты на уже выбранной PLL_USB.
+// Используется только при предварительном расчёте списка частот.
 // ---------------------------------------------------------------------------
 
-static bool dds_apply_frequency(uint32_t frequency_hz, uint8_t output_idx) {
-    uint8_t new_pin;
-    clock_handle_t new_clk_idx;
-    if (!dds_output_for_index(output_idx, &new_pin, &new_clk_idx)) return false;
+static uint64_t dds_plan_score(const DdsPlan* p) {
+    uint64_t ae = (p->err_hz < 0) ? (uint64_t)(-(int64_t)p->err_hz)
+                                  : (uint64_t)p->err_hz;
+    uint64_t sd = p->pll.dither_step;
+    if (sd > 0xFFFFFFFFu - sd) sd = 0xFFFFFFFFu - sd;
+    return ae + (sd >> 14);
+}
 
-    const DdsPlan plan = dds_find_nearest(frequency_hz);
-    if (!plan.valid) return false;
+static DdsPlan dds_plan_on_pll(uint32_t freq_hz, const DdsPllConfig* pll) {
+    DdsPlan best;
+    memset(&best, 0, sizeof(best));
+    uint64_t best_score = UINT64_MAX;
 
-    uint32_t pll_out_hz = 0;
-    if (!dds_set_pll_usb(&plan.pll, &pll_out_hz)) return false;
+    const uint64_t xosc = DDS_XOSC_HZ;
+    const uint64_t pll_out = xosc * pll->fbdiv /
+        ((uint64_t)pll->refdiv * pll->p1 * pll->p2);
+    if (!freq_hz || !pll_out) return best;
 
-    const double carrier_hz =
-        (double)pll_out_hz * 256.0 /
-        ((double)plan.pll.gpout_div_q8 +
-         (double)plan.pll.dither_step / 4294967296.0);
+    const uint64_t fl = (pll_out * 256ULL) / freq_hz;
+    const uint64_t cand[4] = {
+        fl, fl + 1ULL, fl & ~0xFFULL, (fl & ~0xFFULL) + 256ULL
+    };
+    const double ideal = (double)pll_out * 256.0 / (double)freq_hz;
 
-    const bool output_changed =
-        !dds_output_selected || (output_idx != dds_output_idx);
+    for (uint8_t i = 0; i < 4; ++i) {
+        uint64_t dq8 = cand[i];
+        if (dq8 < 256ULL || dq8 > 0xFFFFFFULL) continue;
+        if ((dq8 & 0xFFu) && dq8 < 512ULL) continue;
 
-    // Переназначаем GPIO только при действительной смене выхода.
-    if (output_changed && dds_output_selected) {
-        hw_clear_bits(
-            &clocks_hw->clk[dds_clk_idx].ctrl,
-            CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS
-        );
-        gpio_set_function(dds_pin, GPIO_FUNC_SIO);
-        gpio_set_dir(dds_pin, GPIO_IN);
-    }
+        uint32_t d_min = (uint32_t)(DDS_PLL_OUT_MAX / freq_hz);
+        if (d_min > 16u) d_min = 16u;
+        if (d_min < 2u) d_min = 2u;
+        if (dq8 < (uint64_t)d_min * 256ULL) continue;
 
-    dds_pin = new_pin;
-    dds_clk_idx = new_clk_idx;
-    dds_output_idx = output_idx;
-    dds_output_selected = true;
+        const double rem = ideal - (double)dq8;
+        uint32_t step = 0;
+        if (rem >= 1.0 - 1e-9) {
+            ++dq8;
+            if (dq8 > 0xFFFFFFULL) continue;
+        } else if (rem > 0.0) {
+            step = (uint32_t)(rem * 4294967296.0 + 0.5);
+            if (!step) step = 1;
+        }
 
-    // clock_configure() включает GPOUT внутри себя. Здесь настраиваем
-    // AUXSRC и DIV напрямую, не поднимая ENABLE ни на один момент.
-    hw_clear_bits(
-        &clocks_hw->clk[dds_clk_idx].ctrl,
-        CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS
-    );
-    clocks_hw->clk[dds_clk_idx].div = plan.pll.gpout_div_q8;
-    hw_write_masked(
-        &clocks_hw->clk[dds_clk_idx].ctrl,
-        CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB
-            << CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_LSB,
-        CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_BITS
-    );
-    clock_set_reported_hz(dds_clk_idx, (uint32_t)lrint(carrier_hz));
-
-    dds_target_div_q8 = plan.pll.gpout_div_q8;
-#if DDS_DITHER_EN
-    dds_target_step = plan.pll.dither_step;
-#else
-    dds_target_step = 0;
+        if (step < (1u << 26)) step = 0;
+        else if (step > (0xFFFFFFFFu - (1u << 26))) {
+            ++dq8;
+            if (dq8 > 0xFFFFFFULL) continue;
+            step = 0;
+        }
+#if !DDS_DITHER_EN
+        step = 0;
 #endif
-    dds_dither_reset = true;
-    dds_tone_changed = true;
+        const double eff = (double)dq8 + (double)step / 4294967296.0;
+        const uint32_t actual = (uint32_t)((double)pll_out * 256.0 / eff + 0.5);
+        const int64_t err64 = (int64_t)actual - (int64_t)freq_hz;
+        if (llabs((long long)err64) > 20000LL) continue;
 
-    // ENABLE всё ещё сброшен; физический сигнал появится только в start().
-    if (output_changed) {
-        gpio_set_function(dds_pin, GPIO_FUNC_GPCK);
+        DdsPlan p;
+        memset(&p, 0, sizeof(p));
+        p.pll = *pll;
+        p.pll.gpout_div_q8 = (uint32_t)dq8;
+        p.pll.dither_step = step;
+        p.f_act_hz = actual;
+        p.err_hz = (int32_t)err64;
+        p.clean = ((dq8 & 0xFFu) == 0);
+        p.valid = true;
+
+        const uint64_t score = dds_plan_score(&p);
+        if (score < best_score) {
+            best = p;
+            best_score = score;
+        }
     }
+    return best;
+}
 
-    dds_configured = true;
-    dds_running = false;
+static bool dds_same_pll(const DdsPllConfig* a, const DdsPllConfig* b) {
+    return a->refdiv == b->refdiv && a->fbdiv == b->fbdiv &&
+           a->p1 == b->p1 && a->p2 == b->p2;
+}
+
+static bool dds_add_candidate(DdsPllConfig* candidates, uint8_t* count,
+                              const DdsPllConfig* pll) {
+    for (uint8_t i = 0; i < *count; ++i) {
+        if (dds_same_pll(&candidates[i], pll)) return true;
+    }
+    if (*count >= DDS_MAX_CANDIDATES) return false;
+    candidates[*count] = *pll;
+    ++(*count);
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Разбиение произвольного списка на PLL-группы.
+// Сначала проверяются PLL от каждой заданной частоты и от середин
+// интервалов между соседними частотами. Выбирается PLL, которая
+// качественно покрывает максимум ещё не распределённых частот.
+// ---------------------------------------------------------------------------
+
+static bool dds_build_plan(const uint32_t* frequencies, uint8_t count) {
+    dds_plan_ready = false;
+    dds_tone_count = 0;
+    dds_group_count = 0;
+    if (!frequencies || count == 0 || count > DDS_MAX_FREQUENCIES) return false;
+
+    DdsPllConfig candidates[DDS_MAX_CANDIDATES];
+    uint8_t candidate_count = 0;
+    uint8_t order[DDS_MAX_FREQUENCIES];
+
+    for (uint8_t i = 0; i < count; ++i) {
+        if (frequencies[i] < DDS_FREQ_MIN_HZ ||
+            frequencies[i] > DDS_FREQ_MAX_HZ) return false;
+        order[i] = i;
+        DdsPlan p = dds_find_nearest(frequencies[i]);
+        if (!p.valid) return false;
+        dds_add_candidate(candidates, &candidate_count, &p.pll);
+    }
+
+    // Сортировка индексов по частоте; исходный порядок массива не меняется.
+    for (uint8_t i = 0; i < count; ++i) {
+        for (uint8_t j = i + 1; j < count; ++j) {
+            if (frequencies[order[j]] < frequencies[order[i]]) {
+                uint8_t t = order[i]; order[i] = order[j]; order[j] = t;
+            }
+        }
+    }
+
+    for (uint8_t i = 0; i + 1 < count; ++i) {
+        const uint32_t a = frequencies[order[i]];
+        const uint32_t b = frequencies[order[i + 1]];
+        const uint32_t mid = a + (b - a) / 2u;
+        DdsPlan p = dds_find_nearest(mid);
+        if (p.valid) dds_add_candidate(candidates, &candidate_count, &p.pll);
+    }
+
+    bool assigned[DDS_MAX_FREQUENCIES] = { false };
+    memset(dds_tones, 0, sizeof(dds_tones));
+    memset(dds_groups, 0, sizeof(dds_groups));
+    dds_group_count = 0;
+
+    while (dds_group_count < count) {
+        int best_candidate = -1;
+        uint8_t best_covered = 0;
+        uint64_t best_worst = UINT64_MAX;
+        uint64_t best_total = UINT64_MAX;
+
+        for (uint8_t c = 0; c < candidate_count; ++c) {
+            uint8_t covered = 0;
+            uint64_t worst = 0;
+            uint64_t total = 0;
+            for (uint8_t i = 0; i < count; ++i) {
+                if (assigned[i]) continue;
+                DdsPlan p = dds_plan_on_pll(frequencies[i], &candidates[c]);
+                if (!p.valid) continue;
+                const uint64_t score = dds_plan_score(&p);
+                ++covered;
+                if (score > worst) worst = score;
+                total += score;
+            }
+            if (!covered) continue;
+            if (covered > best_covered ||
+                (covered == best_covered && worst < best_worst) ||
+                (covered == best_covered && worst == best_worst &&
+                 total < best_total)) {
+                best_candidate = c;
+                best_covered = covered;
+                best_worst = worst;
+                best_total = total;
+            }
+        }
+
+        if (best_candidate < 0) return false;
+
+        const uint8_t group = dds_group_count;
+        dds_groups[group].pll = candidates[best_candidate];
+        dds_groups[group].valid = true;
+
+        for (uint8_t i = 0; i < count; ++i) {
+            if (assigned[i]) continue;
+            DdsPlan p = dds_plan_on_pll(frequencies[i],
+                                        &candidates[best_candidate]);
+            if (!p.valid) continue;
+            dds_tones[i].plan = p;
+            dds_tones[i].group = group;
+            assigned[i] = true;
+        }
+        ++dds_group_count;
+    }
+
+    dds_tone_count = count;
+    dds_plan_ready = true;
+    dds_active_group = -1;
+    return true;
+}
+
+
+// ---------------------------------------------------------------------------
+// Выбор выхода и применение заранее рассчитанной частоты
+// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Публичный интерфейс
 // ---------------------------------------------------------------------------
 
-RP2040Gen gen2040;
+RP2040Gen gen2040_v2;
 
-bool RP2040Gen::setFrequency(uint32_t frequency_hz) {
-    return setFrequency(frequency_hz, dds_output_idx);
+bool RP2040Gen::out(uint8_t output_idx) {
+    uint8_t new_pin;
+    clock_handle_t new_clk_idx;
+    if (!dds_output_for_index(output_idx, &new_pin, &new_clk_idx)) return false;
+
+    stop();
+    if (dds_gpio_muxed) {
+        gpio_set_function(dds_pin, GPIO_FUNC_SIO);
+        gpio_set_dir(dds_pin, GPIO_IN);
+    }
+    dds_pin = new_pin;
+    dds_clk_idx = new_clk_idx;
+    dds_output_selected = true;
+    dds_gpio_muxed = false;
+    dds_active_group = -1;
+    return true;
 }
 
-bool RP2040Gen::setFrequency(uint32_t frequency_hz, uint8_t output_idx) {
-    if (frequency_hz < DDS_FREQ_MIN_HZ || frequency_hz > DDS_FREQ_MAX_HZ) {
-        return false;
-    }
-
-    if (output_idx > 3) return false;
+bool RP2040Gen::setFrequency(const uint32_t* frequencies_hz, uint8_t count) {
+    stop();
+    if (!dds_output_selected) return false;
     if (!dds_inited && !dds_init()) return false;
-
-    // Новая частота только настраивается. Перед расчётом выключаем
-    // предыдущую генерацию и до явного start() больше её не включаем.
-    if (dds_output_selected) {
-        hw_clear_bits(
-            &clocks_hw->clk[dds_clk_idx].ctrl,
-            CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS
-        );
-    }
-    dds_running = false;
-
-    return dds_apply_frequency(frequency_hz, output_idx);
+    return dds_build_plan(frequencies_hz, count);
 }
 
-bool RP2040Gen::start() {
-    if (!dds_configured) return false;
-    if (dds_running) return true;
+bool RP2040Gen::start(uint8_t index) {
+    if (!dds_plan_ready || index >= dds_tone_count || !dds_output_selected)
+        return false;
 
-    hw_set_bits(
-        &clocks_hw->clk[dds_clk_idx].ctrl,
-        CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS
-    );
+    const DdsTone& tone = dds_tones[index];
+    const bool pll_changed = (dds_active_group != (int8_t)tone.group);
+
+    if (pll_changed) {
+        if (dds_running) {
+            hw_clear_bits(&clocks_hw->clk[dds_clk_idx].ctrl,
+                          CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS);
+            dds_running = false;
+        }
+        const DdsPllConfig& pll = dds_groups[tone.group].pll;
+        uint32_t pll_out_hz = 0;
+        if (!dds_pause_core1()) return false;
+        const bool pll_ok = dds_set_pll_usb(&pll, &pll_out_hz);
+        if (!pll_ok) {
+            dds_resume_core1();
+            return false;
+        }
+
+        hw_write_masked(
+            &clocks_hw->clk[dds_clk_idx].ctrl,
+            CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB
+                << CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_LSB,
+            CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_BITS
+        );
+        clocks_hw->clk[dds_clk_idx].div = tone.plan.pll.gpout_div_q8;
+        dds_active_group = (int8_t)tone.group;
+        dds_dither_reset = true;
+        dds_resume_core1();
+    }
+
+    dds_target_div_q8 = tone.plan.pll.gpout_div_q8;
+#if DDS_DITHER_EN
+    dds_target_step = tone.plan.pll.dither_step;
+#else
+    dds_target_step = 0;
+#endif
+    dds_tone_changed = true;
+
+    const double carrier_hz =
+        (double)(DDS_XOSC_HZ * (uint64_t)dds_groups[tone.group].pll.fbdiv /
+        ((uint64_t)dds_groups[tone.group].pll.refdiv *
+         dds_groups[tone.group].pll.p1 * dds_groups[tone.group].pll.p2)) *
+        256.0 /
+        ((double)tone.plan.pll.gpout_div_q8 +
+         (double)tone.plan.pll.dither_step / 4294967296.0);
+    clock_set_reported_hz(dds_clk_idx, (uint32_t)lrint(carrier_hz));
+
+    if (!dds_gpio_muxed) {
+        gpio_set_function(dds_pin, GPIO_FUNC_GPCK);
+        dds_gpio_muxed = true;
+    }
+
+    hw_set_bits(&clocks_hw->clk[dds_clk_idx].ctrl,
+                CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS);
     dds_running = true;
     return true;
 }
 
 void RP2040Gen::stop() {
-    if (!dds_configured || !dds_running) return;
-
-    hw_clear_bits(
-        &clocks_hw->clk[dds_clk_idx].ctrl,
-        CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS
-    );
+    if (!dds_output_selected || !dds_running) return;
+    hw_clear_bits(&clocks_hw->clk[dds_clk_idx].ctrl,
+                  CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS);
     dds_running = false;
 }
