@@ -38,7 +38,7 @@
 
 #define DDS_DITHER_EN       1
 
-#define DDS_XOSC_HZ         12000235u
+#define DDS_XOSC_HZ         RP2040GEN_XOSC_HZ
 #define DDS_SYS_HZ          192000000u
 #define DDS_SYS_FBDIV       96u
 #define DDS_SYS_P1          6u
