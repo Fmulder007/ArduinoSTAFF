@@ -330,162 +330,214 @@ static bool __not_in_flash_func(dds_set_pll_usb)(
 }
 
 // ---------------------------------------------------------------------------
-// Поиск параметров PLL_USB + делителя GPOUT
-// Формулы и алгоритм перенесены из vfo_1tone без изменения.
+// Единый расчёт PLL_USB + GPOUT для заданной частоты.
+// Поиск PLL и построение PLL-групп используют одну и ту же функцию.
 // ---------------------------------------------------------------------------
 
-DdsPlan dds_find_nearest(uint32_t freq_hz) {  
-    DdsPlan best; memset(&best, 0, sizeof(best));  
-    DdsPlan best_clean; memset(&best_clean, 0, sizeof(best_clean));  
-    best.err_hz = INT32_MAX; best_clean.err_hz = INT32_MAX;    
-    uint64_t best_score = UINT64_MAX;    
-    uint64_t best_clean_score = UINT64_MAX;    
-  
-    uint64_t xosc = calibrated_xosc_hz();  
-    uint64_t f = freq_hz;  
-  
-    // Перебор refdiv -> postdiv -> fbdiv. refdiv>1 даёт мелкий шаг VCO.  
-    for (uint32_t refdiv = 1; refdiv <= 63; refdiv++) {  
-        uint64_t ref_hz = xosc / refdiv;  
-        if (ref_hz < 1000000u) break;          // вход VCO < 1 МГц — стоп  
-        for (uint32_t p1 = 1; p1 <= 7; p1++) {  
-            for (uint32_t p2 = 1; p2 <= p1; p2++) {   // p2<=p1: SDK требует  
-                uint32_t pd = p1 * p2;  
-                uint64_t fb_lo = (DDS_VCO_MIN_HZ + ref_hz - 1) / ref_hz;  
-                uint64_t fb_hi = DDS_VCO_MAX_HZ / ref_hz;  
-                uint64_t fb_need = (f * pd + ref_hz - 1) / ref_hz;  
-                if (fb_need > fb_lo) fb_lo = fb_need;  
-                if (fb_hi > 320) fb_hi = 320;  
-                if (fb_lo < 16) fb_lo = 16;  
-                if (fb_lo > fb_hi) continue;  
-  
-                for (uint32_t fb = (uint32_t)fb_lo; fb <= (uint32_t)fb_hi; fb++) {  
-                    uint64_t pll_out = ref_hz * fb / pd;  
-                    if (pll_out > DDS_PLL_OUT_MAX) continue;  
-  
-                    uint64_t fl = (pll_out * 256ULL) / f;  
-                    uint64_t cand[4] = { fl, fl + 1,  
-                                         fl & ~0xFFULL,  
-                                         (fl & ~0xFFULL) + 256 };  
-                    // Идеальный делитель 24.8 для этой частоты — нужен  
-                    // для остатка дизера (16 бит, как в vfo_1tone_grid)  
-                    double ideal = (double)pll_out * 256.0 / (double)f;  
-                    for (int c = 0; c < 4; c++) {      
-                        uint64_t dq8 = cand[c];      
-                        if (dq8 < 256 || dq8 > 0xFFFFFFULL) continue;      
-                        if ((dq8 & 0xFFu) && dq8 < 512) continue; // дробь при int<2  
-                        /*// Гейт на малый делитель: при D<D_min один LSB frac    
-                        // = f/(256*D) слишком велик для FSK. Адаптивно:    
-                        // если pll_out_max/f < 16 (ВЧ, ~47+ МГц), порог    
-                        // опускается до физически достижимого D_max —    
-                        // иначе на 50 МГц нет ни одного кандидата.    
-                        uint32_t d_min = (uint32_t)(DDS_PLL_OUT_MAX / f);    
-                        if (d_min > 16) d_min = 16;    
-                        if (d_min < 2)  d_min = 2;    
-                        if (dq8 < d_min * 256u) continue;    */
-						// Адаптивный порог минимального делителя.
-// На ВЧ (> ~40 МГц) жёсткий порог 16 убивает все хорошие решения,
-// поэтому разрешаем меньшие делители. Для низких частот оставляем
-// защиту от слишком крупного шага LSB (важно для FSK).
-uint32_t d_min;
-if (f >= 40000000u) {
-    // ВЧ: разрешаем всё, что физически достижимо (минимум 2)
-    d_min = 2;
-} else {
-    d_min = (uint32_t)(DDS_PLL_OUT_MAX / f);
-    if (d_min > 16) d_min = 16;
-    if (d_min < 2)  d_min = 2;
+// Минимальный делитель в формате Q8.
+// Выше 40 МГц разрешаем D >= 2; ниже сохраняем ограничение,
+// защищающее от чрезмерно большого шага одного LSB для FSK.
+static uint32_t dds_min_div_q8(uint32_t freq_hz) {
+    uint32_t d_min;
+
+    if (freq_hz >= 40000000u) {
+        d_min = 2u;
+    } else {
+        d_min = (uint32_t)(DDS_PLL_OUT_MAX / freq_hz);
+        if (d_min > 16u) d_min = 16u;
+        if (d_min < 2u) d_min = 2u;
+    }
+
+    return d_min * 256u;
 }
-if (dq8 < d_min * 256u) continue;
-                        // Эффективный делитель с дизером: dq8 + step/65536.  
-                        // Дизер только добавляет (carry -> +1 LSB), поэтому  
-                        // при rem<0 притянуть вниз нельзя — step=0.  
-                        double rem = ideal - (double)dq8;          // -1..+1        
-                        uint32_t st = 0;        
-                        if (rem >= 1.0 - 1e-9) {                   // rem~1: перенос в div          
-                            dq8 += 1;          
-                            if (dq8 > 0xFFFFFFULL) continue;       // вышли за 24.8          
-                            if ((dq8 & 0xFFu) && dq8 < 512) continue; // дробь при int<2      
-                            st = 0;          
-                        } else if (rem > 0.0) {        
-                            st = (uint32_t)(rem * 4294967296.0 + 0.5);        
-                            if (st == 0u) st = 1u;                 // rem>0 -> минимум 1        
-                        }        
-                        // Snap-to-clean: остаток < ~1.5% LSB — не дизерим.  
-                        // Калиброванный XOSC (+23 ppm) сдвигает ideal с целого  
-                        // узла на ~0.003 — без широкого snap чистый тон  
-                        // превращается в дизерный «холм».  
-                        if (st < (1u << 26)) st = 0;  
-                        else if (st > (0xFFFFFFFFu - (1u << 26))) {  
-                            dq8 += 1;                 // rem~1 снизу: перенос  
-                            if (dq8 > 0xFFFFFFULL) continue;  
-                            if ((dq8 & 0xFFu) && dq8 < 512) continue;  
-                            st = 0;  
-                        }        
-#if !DDS_DITHER_EN    
-                        st = 0;   // обходочка: ближайший узел div_q8, без дизера    
-#endif    
-                        double eff = (double)dq8 + (double)st / 4294967296.0;      
-                        uint64_t fa = (uint64_t)((double)pll_out * 256.0 / eff + 0.5);    
-                        int64_t err = (int64_t)fa - (int64_t)f;      
-                        uint64_t aerr = (err < 0) ? (uint64_t)(-err) : (uint64_t)err;    
-                        bool clean = ((dq8 & 0xFFu) == 0);    
-    
-                        // Скоринг как в vfo_dds: ошибка частоты + штраф за      
-                        // дизер. step_dist = расстояние step до ближайшего      
-                        // целого узла (0..2^31). step=0 -> чистый статичный      
-                        // делитель; step~2^31 -> максимальный «холм».      
-                        // Вес усилен: сдвиг >>14 — 1% LSB (~43 млн) ~ +2600 ед.    
-                        // Узел с малым step побеждает даже ценой ошибки в    
-                        // десятки Гц — для FSK 170 Гц это приемлемо, а полка    
-                        // дизера критичнее точности несущей.    
-                        // Мягкий потолок ошибки: ±20 кГц — отсекает совсем  
-                        // дикие промахи, но пропускает step=0-узлы с err в  
-                        // единицы кГц. Чистая линия важнее точности несущей:  
-                        // на 2м дизерный тон = шумовой горб (swing~113 кГц).  
-                        if (aerr > 20000) continue;  
-                        uint64_t step_dist = (st < (0xFFFFFFFFu - st))        
-                                             ? st : (0xFFFFFFFFu - st);        
-                        uint64_t score = aerr + (step_dist >> 14);        
-                        // Жёсткий штраф: frac==0 при step!=0 — худший случай    
-                        // (как в vfo_dds: frac=0 + step>0 -> +1<<42).    
-                        if (clean && st != 0) score += (1ULL << 30);    
-    
-                        if (score < best_score) {      
-                            best_score = score;  
-                            best.pll.refdiv = refdiv; best.pll.fbdiv = fb;    
-                            best.pll.p1 = p1; best.pll.p2 = p2;    
-                            best.pll.gpout_div_q8 = (uint32_t)dq8;    
-                            best.pll.dither_step = st;    
-                            best.f_act_hz = (uint32_t)fa;    
-                            best.err_hz = (int32_t)err;    
-                            best.clean = clean; best.valid = true;    
-                        }    
-                        if (clean && score < best_clean_score) {      
-                            best_clean_score = score;  
-                            best_clean.pll.refdiv = refdiv; best_clean.pll.fbdiv = fb;    
-                            best_clean.pll.p1 = p1; best_clean.pll.p2 = p2;    
-                            best_clean.pll.gpout_div_q8 = (uint32_t)dq8;    
-                            best_clean.pll.dither_step = st;    
-                            best_clean.f_act_hz = (uint32_t)fa;    
-                            best_clean.err_hz = (int32_t)err;    
-                            best_clean.clean = true; best_clean.valid = true;    
-                        }    
-                        if (clean && err == 0 && st == 0) return best_clean;    
-                    }  
-                }  
-            }  
-        }  
-    }  // refdiv  
-  
-    // CLEAN-ветка принимается только с нулевым step — иначе это    
-    // дизерный узел с целым frac, который даёт «холм» хуже обычного.    
-    if (best_clean.valid && best_clean.pll.dither_step == 0 &&    
-        llabs(best_clean.err_hz) <= DDS_CLEAN_ERR_HZ)    
-        return best_clean;    
-    return best;    
-}  
-  
+
+// Оценка с лексикографическим приоритетом:
+// 1) чистый статический тон с ошибкой <= DDS_CLEAN_ERR_HZ;
+// 2) минимальная абсолютная ошибка в герцах;
+// 3) отсутствие нежелательного CLEAN + активный MASH;
+// 4) минимальное отклонение MASH step от ближайшего целого узла.
+//
+// Вес ошибки выбран так, чтобы 1 Гц всегда был важнее любой разницы MASH.
+static uint64_t dds_plan_score(const DdsPlan* p) {
+    const uint64_t ae = (p->err_hz < 0)
+        ? (uint64_t)(-(int64_t)p->err_hz)
+        : (uint64_t)p->err_hz;
+
+    const uint64_t step = p->pll.dither_step;
+    const uint64_t step_dist =
+        (step < (0xFFFFFFFFULL - step)) ? step : (0xFFFFFFFFULL - step);
+
+    const bool clean_static =
+        p->clean && (p->pll.dither_step == 0u) &&
+        (ae <= DDS_CLEAN_ERR_HZ);
+
+    const uint64_t clean_preference = clean_static ? 0ULL : (1ULL << 56);
+    const uint64_t clean_dither_penalty =
+        (p->clean && p->pll.dither_step != 0u) ? (1ULL << 32) : 0ULL;
+
+    return clean_preference +
+           (ae * (1ULL << 34)) +
+           clean_dither_penalty +
+           step_dist;
+}
+
+// Рассчитать оптимальный делитель и MASH для одной частоты
+// на уже заданной конфигурации PLL_USB.
+static DdsPlan dds_plan_on_pll(uint32_t freq_hz, const DdsPllConfig* pll) {
+    DdsPlan best;
+    memset(&best, 0, sizeof(best));
+
+    if (!freq_hz || !pll || !pll->refdiv || !pll->fbdiv ||
+        !pll->p1 || !pll->p2) {
+        return best;
+    }
+
+    // Та же целочисленная формула, что и в dds_set_pll_usb().
+    const uint64_t xosc = DDS_XOSC_HZ;
+    const uint64_t pll_den =
+        (uint64_t)pll->refdiv * pll->p1 * pll->p2;
+    const uint64_t pll_num = xosc * pll->fbdiv;
+
+    // Проверяем предел по точному отношению, до целочисленного деления.
+    if (pll_num > (uint64_t)DDS_PLL_OUT_MAX * pll_den) return best;
+
+    const uint64_t pll_out = pll_num / pll_den;
+    if (!pll_out) return best;
+
+    const uint64_t fl = (pll_out * 256ULL) / freq_hz;
+    const uint64_t candidates[4] = {
+        fl,
+        fl + 1ULL,
+        fl & ~0xFFULL,
+        (fl & ~0xFFULL) + 256ULL
+    };
+
+    const double ideal = (double)pll_out * 256.0 / (double)freq_hz;
+    const uint32_t min_div_q8 = dds_min_div_q8(freq_hz);
+    uint64_t best_score = UINT64_MAX;
+
+    for (uint8_t i = 0; i < 4; ++i) {
+        uint64_t dq8 = candidates[i];
+
+        if (dq8 < 256ULL || dq8 > 0xFFFFFFULL) continue;
+
+        double rem = ideal - (double)dq8;
+        uint32_t step = 0;
+
+        if (rem >= 1.0 - 1e-9) {
+            ++dq8;
+            if (dq8 > 0xFFFFFFULL) continue;
+        } else if (rem > 0.0) {
+            step = (uint32_t)(rem * 4294967296.0 + 0.5);
+            if (!step) step = 1u;
+        }
+
+        // Snap-to-clean: малый остаток не требует MASH-дизеринга.
+        if (step < (1u << 26)) {
+            step = 0;
+        } else if (step > (0xFFFFFFFFu - (1u << 26))) {
+            ++dq8;
+            if (dq8 > 0xFFFFFFULL) continue;
+            step = 0;
+        }
+
+#if !DDS_DITHER_EN
+        step = 0;
+#endif
+
+        // Все ограничения делителя проверяются после нормализации dq8.
+        if (dq8 < min_div_q8 || dq8 > 0xFFFFFFULL) continue;
+        if ((dq8 & 0xFFu) && dq8 < 512ULL) continue;
+
+        const double eff = (double)dq8 +
+                           (double)step / 4294967296.0;
+        const uint32_t actual =
+            (uint32_t)((double)pll_out * 256.0 / eff + 0.5);
+        const int64_t err64 = (int64_t)actual - (int64_t)freq_hz;
+        const uint64_t abs_err = (err64 < 0)
+            ? (uint64_t)(-err64)
+            : (uint64_t)err64;
+
+        if (abs_err > 20000ULL) continue;
+
+        DdsPlan plan;
+        memset(&plan, 0, sizeof(plan));
+        plan.pll = *pll;
+        plan.pll.gpout_div_q8 = (uint32_t)dq8;
+        plan.pll.dither_step = step;
+        plan.f_act_hz = actual;
+        plan.err_hz = (int32_t)err64;
+        plan.clean = ((dq8 & 0xFFu) == 0u);
+        plan.valid = true;
+
+        const uint64_t score = dds_plan_score(&plan);
+        if (score < best_score) {
+            best = plan;
+            best_score = score;
+        }
+    }
+
+    return best;
+}
+
+// Перебор конфигураций PLL_USB. Все варианты делителя и MASH
+// рассчитываются только в dds_plan_on_pll(), без дублирования формул.
+DdsPlan dds_find_nearest(uint32_t freq_hz) {
+    DdsPlan best;
+    memset(&best, 0, sizeof(best));
+
+    if (!freq_hz) return best;
+
+    const uint64_t xosc = DDS_XOSC_HZ;
+    uint64_t best_score = UINT64_MAX;
+
+    for (uint32_t refdiv = 1; refdiv <= 63; ++refdiv) {
+        if (xosc < (uint64_t)refdiv * 1000000ULL) break;
+
+        for (uint32_t p1 = 1; p1 <= 7; ++p1) {
+            for (uint32_t p2 = 1; p2 <= p1; ++p2) {
+                const uint32_t pd = p1 * p2;
+
+                // Границы FBDIV вычисляются по полному отношению XOSC/REFDIV,
+                // без предварительного усечения ref_hz = XOSC / REFDIV.
+                uint64_t fb_lo =
+                    ((uint64_t)DDS_VCO_MIN_HZ * refdiv + xosc - 1ULL) / xosc;
+                uint64_t fb_hi =
+                    ((uint64_t)DDS_VCO_MAX_HZ * refdiv) / xosc;
+                const uint64_t fb_need_num =
+                    (uint64_t)freq_hz * pd * refdiv;
+                const uint64_t fb_need =
+                    (fb_need_num + xosc - 1ULL) / xosc;
+
+                if (fb_need > fb_lo) fb_lo = fb_need;
+                if (fb_hi > 320ULL) fb_hi = 320ULL;
+                if (fb_lo < 16ULL) fb_lo = 16ULL;
+                if (fb_lo > fb_hi) continue;
+
+                for (uint32_t fb = (uint32_t)fb_lo;
+                     fb <= (uint32_t)fb_hi; ++fb) {
+                    DdsPllConfig pll;
+                    memset(&pll, 0, sizeof(pll));
+                    pll.refdiv = refdiv;
+                    pll.fbdiv = fb;
+                    pll.p1 = p1;
+                    pll.p2 = p2;
+
+                    const DdsPlan plan = dds_plan_on_pll(freq_hz, &pll);
+                    if (!plan.valid) continue;
+
+                    const uint64_t score = dds_plan_score(&plan);
+                    if (score < best_score) {
+                        best = plan;
+                        best_score = score;
+                    }
+                }
+            }
+        }
+    }
+
+    return best;
+}
 
 
 // ---------------------------------------------------------------------------
@@ -576,87 +628,8 @@ static bool dds_init(void) {
 }
 
 
-// ---------------------------------------------------------------------------
-// Оценка частоты на уже выбранной PLL_USB.
-// Используется только при предварительном расчёте списка частот.
-// ---------------------------------------------------------------------------
-
-static uint64_t dds_plan_score(const DdsPlan* p) {
-    uint64_t ae = (p->err_hz < 0) ? (uint64_t)(-(int64_t)p->err_hz)
-                                  : (uint64_t)p->err_hz;
-    uint64_t sd = p->pll.dither_step;
-    if (sd > 0xFFFFFFFFu - sd) sd = 0xFFFFFFFFu - sd;
-    return ae + (sd >> 14);
-}
-
-static DdsPlan dds_plan_on_pll(uint32_t freq_hz, const DdsPllConfig* pll) {
-    DdsPlan best;
-    memset(&best, 0, sizeof(best));
-    uint64_t best_score = UINT64_MAX;
-
-    const uint64_t xosc = DDS_XOSC_HZ;
-    const uint64_t pll_out = xosc * pll->fbdiv /
-        ((uint64_t)pll->refdiv * pll->p1 * pll->p2);
-    if (!freq_hz || !pll_out) return best;
-
-    const uint64_t fl = (pll_out * 256ULL) / freq_hz;
-    const uint64_t cand[4] = {
-        fl, fl + 1ULL, fl & ~0xFFULL, (fl & ~0xFFULL) + 256ULL
-    };
-    const double ideal = (double)pll_out * 256.0 / (double)freq_hz;
-
-    for (uint8_t i = 0; i < 4; ++i) {
-        uint64_t dq8 = cand[i];
-        if (dq8 < 256ULL || dq8 > 0xFFFFFFULL) continue;
-        if ((dq8 & 0xFFu) && dq8 < 512ULL) continue;
-
-        uint32_t d_min = (uint32_t)(DDS_PLL_OUT_MAX / freq_hz);
-        if (d_min > 16u) d_min = 16u;
-        if (d_min < 2u) d_min = 2u;
-        if (dq8 < (uint64_t)d_min * 256ULL) continue;
-
-        const double rem = ideal - (double)dq8;
-        uint32_t step = 0;
-        if (rem >= 1.0 - 1e-9) {
-            ++dq8;
-            if (dq8 > 0xFFFFFFULL) continue;
-        } else if (rem > 0.0) {
-            step = (uint32_t)(rem * 4294967296.0 + 0.5);
-            if (!step) step = 1;
-        }
-
-        if (step < (1u << 26)) step = 0;
-        else if (step > (0xFFFFFFFFu - (1u << 26))) {
-            ++dq8;
-            if (dq8 > 0xFFFFFFULL) continue;
-            step = 0;
-        }
-#if !DDS_DITHER_EN
-        step = 0;
-#endif
-        const double eff = (double)dq8 + (double)step / 4294967296.0;
-        const uint32_t actual = (uint32_t)((double)pll_out * 256.0 / eff + 0.5);
-        const int64_t err64 = (int64_t)actual - (int64_t)freq_hz;
-        if (llabs((long long)err64) > 20000LL) continue;
-
-        DdsPlan p;
-        memset(&p, 0, sizeof(p));
-        p.pll = *pll;
-        p.pll.gpout_div_q8 = (uint32_t)dq8;
-        p.pll.dither_step = step;
-        p.f_act_hz = actual;
-        p.err_hz = (int32_t)err64;
-        p.clean = ((dq8 & 0xFFu) == 0);
-        p.valid = true;
-
-        const uint64_t score = dds_plan_score(&p);
-        if (score < best_score) {
-            best = p;
-            best_score = score;
-        }
-    }
-    return best;
-}
+// dds_plan_on_pll() и dds_plan_score() выше являются общими
+// для поиска PLL и построения многотонального плана.
 
 static bool dds_same_pll(const DdsPllConfig* a, const DdsPllConfig* b) {
     return a->refdiv == b->refdiv && a->fbdiv == b->fbdiv &&
