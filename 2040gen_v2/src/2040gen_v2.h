@@ -19,7 +19,7 @@
 #define RP2040GEN_XOSC_HZ 12000235UL
 #endif
 
-class RP2040Gen {
+class class_2040_gen_v2 {
 public:
     // Выбор физического выхода: 0=GP21, 1=GP23, 2=GP24, 3=GP25.
     bool out(uint8_t output_index);
@@ -33,4 +33,4 @@ public:
     void stop();
 };
 
-extern RP2040Gen gen2040_v2;
+extern class_2040_gen_v2 i2040gen_v2;
