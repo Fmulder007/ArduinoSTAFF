@@ -792,7 +792,7 @@ bool class_2040_gen_v2::out(uint8_t output_idx) {
     return true;
 }
 
-bool class_2040_gen_v2::setFrequency(const uint32_t* frequencies_hz, uint8_t count) {
+bool class_2040_gen_v2::setFrequencyImpl(const uint32_t* frequencies_hz, uint8_t count) {
     stop();
     if (!dds_output_selected) return false;
     if (!dds_inited && !dds_init()) return false;
