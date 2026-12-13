@@ -2,7 +2,7 @@
  * Многочастотный генератор: частоты рассчитываются заранее.
  * Выход GPOUT0 = GP21.
  */
-#include "2040gen.h"
+#include "2040gen_v2.h"
 
 const uint32_t frequencies[] = {
     7000000UL,
