@@ -85,7 +85,10 @@ static double calibrated_xosc_hz(void) {
 static volatile bool dds_inited = false;
 static volatile bool dds_running = false;
 static uint8_t dds_pin = 21;
+static uint8_t dds_output_idx = 0;
 static clock_handle_t dds_clk_idx = clk_gpout0;
+static volatile bool dds_configured = false;
+static bool dds_output_selected = false;
 
 static volatile uint32_t dds_target_div_q8 = 256;
 static volatile uint32_t dds_target_step = 0;
@@ -188,12 +191,14 @@ static bool wait_core1_flag(volatile bool* flag, bool expected, uint32_t timeout
 // GPOUT: соответствие выводов тактовым каналам RP2040
 // ---------------------------------------------------------------------------
 
-static bool dds_clk_for_pin(uint8_t pin, clock_handle_t* clk_idx) {
-    switch (pin) {
-        case 21: *clk_idx = clk_gpout0; return true;
-        case 23: *clk_idx = clk_gpout1; return true;
-        case 24: *clk_idx = clk_gpout2; return true;
-        case 25: *clk_idx = clk_gpout3; return true;
+static bool dds_output_for_index(
+    uint8_t output_idx, uint8_t* pin, clock_handle_t* clk_idx
+) {
+    switch (output_idx) {
+        case 0: *pin = 21; *clk_idx = clk_gpout0; return true;
+        case 1: *pin = 23; *clk_idx = clk_gpout1; return true;
+        case 2: *pin = 24; *clk_idx = clk_gpout2; return true;
+        case 3: *pin = 25; *clk_idx = clk_gpout3; return true;
         default: return false;
     }
 }
@@ -440,11 +445,8 @@ DdsPlan dds_find_nearest(uint32_t freq_hz) {
 // Инициализация тактовых доменов — вызывается автоматически при первом тоне
 // ---------------------------------------------------------------------------
 
-static bool dds_init(uint8_t pin) {
-    if (dds_inited) return pin == dds_pin;
-
-    clock_handle_t clk_idx;
-    if (!dds_clk_for_pin(pin, &clk_idx)) return false;
+static bool dds_init(void) {
+    if (dds_inited) return true;
 
     // Arduino-Pico запускает Core 1 перед setup(). Ждём loop1() библиотеки
     // и паркуем его, чтобы безопасно изменить PLL_SYS и делитель flash.
@@ -520,11 +522,6 @@ static bool dds_init(uint8_t pin) {
         12000000u
     );
 
-    dds_pin = pin;
-    dds_clk_idx = clk_idx;
-    gpio_set_function(pin, GPIO_FUNC_SIO);
-    gpio_set_dir(pin, GPIO_IN);
-
     dds_inited = true;
     dds_core1_pause_request = false;
 
@@ -535,7 +532,11 @@ static bool dds_init(uint8_t pin) {
 // Применение одной частоты
 // ---------------------------------------------------------------------------
 
-static bool dds_apply_frequency(uint32_t frequency_hz) {
+static bool dds_apply_frequency(uint32_t frequency_hz, uint8_t output_idx) {
+    uint8_t new_pin;
+    clock_handle_t new_clk_idx;
+    if (!dds_output_for_index(output_idx, &new_pin, &new_clk_idx)) return false;
+
     const DdsPlan plan = dds_find_nearest(frequency_hz);
     if (!plan.valid) return false;
 
@@ -546,6 +547,24 @@ static bool dds_apply_frequency(uint32_t frequency_hz) {
         (double)pll_out_hz * 256.0 /
         ((double)plan.pll.gpout_div_q8 +
          (double)plan.pll.dither_step / 4294967296.0);
+
+    const bool output_changed =
+        !dds_output_selected || (output_idx != dds_output_idx);
+
+    // Переназначаем GPIO только при действительной смене выхода.
+    if (output_changed && dds_output_selected) {
+        hw_clear_bits(
+            &clocks_hw->clk[dds_clk_idx].ctrl,
+            CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS
+        );
+        gpio_set_function(dds_pin, GPIO_FUNC_SIO);
+        gpio_set_dir(dds_pin, GPIO_IN);
+    }
+
+    dds_pin = new_pin;
+    dds_clk_idx = new_clk_idx;
+    dds_output_idx = output_idx;
+    dds_output_selected = true;
 
     clock_configure(
         dds_clk_idx,
@@ -566,10 +585,16 @@ static bool dds_apply_frequency(uint32_t frequency_hz) {
     dds_dither_reset = true;
     dds_tone_changed = true;
 
-    gpio_set_function(dds_pin, GPIO_FUNC_GPCK);
+    if (output_changed) {
+        gpio_set_function(dds_pin, GPIO_FUNC_GPCK);
+    }
 
+    dds_configured = true;
     dds_running = true;
-    clocks_hw->clk[dds_clk_idx].ctrl |= CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS;
+    hw_set_bits(
+        &clocks_hw->clk[dds_clk_idx].ctrl,
+        CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS
+    );
 
     return true;
 }
@@ -581,27 +606,38 @@ static bool dds_apply_frequency(uint32_t frequency_hz) {
 RP2040Gen gen2040;
 
 bool RP2040Gen::setFrequency(uint32_t frequency_hz) {
-    return setFrequency(frequency_hz, dds_inited ? dds_pin : 21);
+    return setFrequency(frequency_hz, dds_output_idx);
 }
 
-bool RP2040Gen::setFrequency(uint32_t frequency_hz, uint8_t pin) {
+bool RP2040Gen::setFrequency(uint32_t frequency_hz, uint8_t output_idx) {
     if (frequency_hz < DDS_FREQ_MIN_HZ || frequency_hz > DDS_FREQ_MAX_HZ) {
         return false;
     }
 
-    if (!dds_inited && !dds_init(pin)) return false;
-    if (pin != dds_pin) return false;
+    if (output_idx > 3) return false;
+    if (!dds_inited && !dds_init()) return false;
 
-    return dds_apply_frequency(frequency_hz);
+    return dds_apply_frequency(frequency_hz, output_idx);
+}
+
+bool RP2040Gen::start() {
+    if (!dds_configured) return false;
+    if (dds_running) return true;
+
+    hw_set_bits(
+        &clocks_hw->clk[dds_clk_idx].ctrl,
+        CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS
+    );
+    dds_running = true;
+    return true;
 }
 
 void RP2040Gen::stop() {
-    if (!dds_inited || !dds_running) return;
+    if (!dds_configured || !dds_running) return;
 
-    clocks_hw->clk[dds_clk_idx].ctrl &= ~CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS;
-    gpio_set_function(dds_pin, GPIO_FUNC_SIO);
-    gpio_set_dir(dds_pin, GPIO_IN);
+    hw_clear_bits(
+        &clocks_hw->clk[dds_clk_idx].ctrl,
+        CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS
+    );
     dds_running = false;
 }
-
-
