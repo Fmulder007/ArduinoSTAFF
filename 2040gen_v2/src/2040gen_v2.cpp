@@ -373,12 +373,14 @@ static uint64_t dds_plan_score(const DdsPlan* p) {
 
     const uint64_t clean_preference = clean_static ? 0ULL : (1ULL << 56);
     const uint64_t clean_dither_penalty =
-        (p->clean && p->pll.dither_step != 0u) ? (1ULL << 32) : 0ULL;
+        (p->clean && p->pll.dither_step != 0u) ? (1ULL << 30) : 0ULL;
 
+    // Максимальный MASH-штраф меньше веса 1 Гц ошибки:
+    // точность несущей всегда имеет приоритет над качеством дизеринга.
     return clean_preference +
-           (ae * (1ULL << 34)) +
+           (ae * (1ULL << 31)) +
            clean_dither_penalty +
-           step_dist;
+           (step_dist >> 14);
 }
 
 // Рассчитать оптимальный делитель и MASH для одной частоты
