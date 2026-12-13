@@ -106,10 +106,10 @@ public:
         dds_v3_register_mash_config(true, nullptr, -1, 2);
 #elif DDS_DITHER_EN == 2
         dds_v3_register_mash_config(
-            true, &dds_v3_detail::prbs_dither, -2, 3);
+            true, &dds_v3_detail::prbs_dither, -2, 2);
 #elif DDS_DITHER_EN == 3
         dds_v3_register_mash_config(
-            true, &dds_v3_detail::shaped_prbs_dither, -2, 3);
+            true, &dds_v3_detail::shaped_prbs_dither, -2, 2);
 #endif
     }
 };
