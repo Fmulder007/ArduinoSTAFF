@@ -60,13 +60,15 @@ enum { DDS_V3_DITHER_AMPLITUDE = (1u << 20) };
 
 namespace dds_v3_detail {
 
+// PRBS31: x^31 + x^28 + 1, ненулевое состояние LFSR.
 static inline uint8_t prbs31_next(DdsV3MashState* state) {
     uint32_t lfsr = state->prbs31 & 0x7FFFFFFFu;
     if (!lfsr) lfsr = 1u;
 
-    const uint8_t bit = (uint8_t)((lfsr >> 30) & 1u);
-    const uint32_t feedback = ((lfsr >> 30) ^ (lfsr >> 27)) & 1u;
-    state->prbs31 = ((lfsr << 1) | feedback) & 0x7FFFFFFFu;
+    const uint8_t bit = (uint8_t)(lfsr & 1u);
+    lfsr >>= 1;
+    if (bit) lfsr ^= 0x48000000u;
+    state->prbs31 = lfsr;
     return bit;
 }
 
