@@ -4,6 +4,8 @@
 
 Текущий анализ аппаратного DDS: [climate_beacon_esp32_port.md](climate_beacon_esp32_port.md).
 
-Практическая архитектура общего передающего тракта и план теста `HELLO WORLD`: [tx_architecture.md](tx_architecture.md).
+Практическая архитектура общего передающего тракта: [tx_architecture.md](tx_architecture.md).
+
+План реализации и критерии проверки: [plan.md](plan.md).
 
 Исходный обзор режимов другого проекта RP2040 CW Beacon: [original.md](original.md).
