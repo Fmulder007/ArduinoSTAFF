@@ -84,6 +84,10 @@ struct TxSpan {
 
 Для SPI3/VSPI штатные IO_MUX линии: SCLK — GPIO18, MISO/Q — GPIO19, MOSI/D — GPIO23, QUADWP — GPIO22, QUADHD — GPIO21. Все четыре линии данных QIO доступны на выводах ESP32-WROOM-32U. Используем именно выделенные IO_MUX pins, а не GPIO Matrix. CS можно не назначать, если он не требуется самому потоку.
 
+В ESP-IDF 6.1.1 это выбирается через `spi_bus_config_t.flags`: для SIO задаются `SPICOMMON_BUSFLAG_MASTER | SPICOMMON_BUSFLAG_IOMUX_PINS`, `data0_io_num=23`, `sclk_io_num=18`, остальные data pins — `-1`. Для QIO дополнительно задаются `data1_io_num=19`, `data2_io_num=22`, `data3_io_num=21` и capability `SPICOMMON_BUSFLAG_QUAD`. **Не ставить** `SPICOMMON_BUSFLAG_GPIO_PINS`: он принудительно включает GPIO Matrix. В исходнике ESP-IDF функция `bus_uses_iomux_pins()` сравнивает каждый назначенный pin с аппаратной картой SPI3 и только после совпадения выбирает прямой IO_MUX путь.
+
+В качестве низкорискового старта можно использовать штатную инициализацию `spi_bus_initialize()` / `spi_bus_add_device()`, выполнить одну dummy-транзакцию, дождаться её завершения и затем перейти к прямому управлению SPI3/DMA-регистрами по схеме continuous stream. После передачи владения периферией собственному streamer-у нельзя продолжать ставить обычные SPI transactions через тот же driver handle: его ISR и внутреннее состояние не должны конкурировать с ручной DMA-цепочкой. Habr-пример демонстрирует приём с dummy transaction и дальнейшим ручным запуском, но окончательное разделение владения SPI driver/streamer нужно оформить явно в нашем backend.
+
 Практический пример continuous DMA и QIO-развёртки четырёх линий: https://habr.com/ru/companies/timeweb/articles/856924/
 
 Пример полезен как доказательство работы циклической QIO DMA-цепочки, но работает только на 250 kHz и использует GPIO Matrix; он не доказывает 80-MHz режим, точность выборки или динамический refill буферов на лету. В том примере повторяются статические данные.
