@@ -71,6 +71,23 @@ struct TxSpan {
 4. DDS renderer хранит фазу и позицию внутри текущего `TxSpan`, поэтому границы DMA никак не влияют на сигнал.
 5. Кодеки и прикладные задачи не обращаются к SPI-регистрам напрямую.
 
+### Владение SPI и запуск собственного streamer-а
+
+Проверен путь инициализации в ESP-IDF 6.1.1:
+
+- `spi_bus_initialize(SPI3_HOST, ... , SPI_DMA_CH_AUTO)` резервирует SPI host, включает периферию, выделяет/подключает DMA channel, настраивает IO_MUX и bus lock. Внутри `spi_bus_initialize()` нет вызова `spi_master_init_driver()` и не устанавливается обработчик `spi_intr`.
+- `spi_bus_add_device()` лениво вызывает `spi_master_init_driver()`: тот выделяет SPI host context, регистрирует `esp_intr_alloc(..., spi_intr, ...)`, вызывает `spi_hal_init()` и подключает управление прерываниями к SPI bus lock.
+- Следовательно, наш первый backend должен вызвать `spi_bus_initialize()`, но **не вызывать `spi_bus_add_device()`**. После этого приложение само инициализирует регистры SPI3, свой циклический `lldesc_t` ring и обработку DMA EOF. Это исключает конкуренцию с очередью транзакций и ISR штатного master driver.
+
+`spi_bus_initialize()` также вызывает `spicommon_dma_chan_alloc()`: классический ESP32 резервирует свободный SPI DMA channel, включает его clock/reset и записывает соответствие host↔DMA channel в `DPORT_SPI_DMA_CHAN_SEL_REG`. Использовать этот путь проще и безопаснее, чем вручную занимать DMA channel. Внутренние descriptor arrays, выделяемые API под обычные транзакции, нашему streamer-у не нужны; свои descriptors и sample buffers выделяем отдельно через `heap_caps_malloc(..., MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)` с выравниванием, требуемым hardware.
+
+Для начальной конфигурации не требуется dummy transaction и не нужно устанавливать SPI device handle. Не вызываем `spi_bus_free()` во время TX. Низкоуровневые регистры и layout дескрипторов привязываем к версии Arduino-ESP32 4.0.0 / ESP-IDF 6.1.1; это осознанная зависимость backend-а, а не универсальный Arduino SPI API.
+
+Источники:
+- ESP-IDF 6.1.1 `spi_common.c`, bus init и DMA channel allocation: https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_driver_spi/src/gpspi/spi_common.c
+- ESP-IDF 6.1.1 `spi_master.c`, lazy master-driver init and ISR allocation: https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_driver_spi/src/gpspi/spi_master.c
+- ESP-IDF 6.1.1 `spi_hal.c`, low-level master initialization: https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_hal_gpspi/spi_hal.c
+
 ### 80 MHz: SIO и QIO
 
 В документации классического ESP32 есть общее ограничение GP-SPI до APB/2 для обычного делённого режима. Но предусмотрено специальное исключение: если `SPI_CLK_EQU_SYSCLK=1` и поля делителей равны нулю, SPI clock равен APB clock — 80 MHz. Низкоуровневый драйвер ESP-IDF 6.1.1 явно использует это исключение: `spi_ll_master_cal_clock()` при запросе выше 75% APB устанавливает `clk_equ_sysclk=1` и возвращает `fapb`. Это означает, что 80 MHz доступны не только QIO: однолинейный data lane также остаётся кандидатом на 80 MS/s. Точный режим надо подтвердить осциллографом на нашей плате.
