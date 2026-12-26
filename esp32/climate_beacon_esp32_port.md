@@ -208,3 +208,29 @@
 ### Следствие для архитектуры
 
 Ключевой вариант теперь выглядит так: одна SPI operation с MOSI bit length до 2^24 бит (~209,7 ms при 80 MHz), а её DMA descriptor chain пополняется на лету до исчерпания текущего tail. Если SPI_OUTLINK_RESTART действительно позволяет добавлять дескрипторы без останова SPI user transaction, то можно сделать непрерывный поток без повторного запуска SPI на каждом блоке. Это пока гипотеза, но уже опирается на конкретный управляющий регистр, а не только на общее описание DMA linked list.
+
+
+## Уточнение по непрерывному SPI DMA (26.12.2026)
+
+Сверка с ESP32 TRM 5.2 исправляет прежнюю формулировку: `SPI_OUTLINK_RESTART` присутствует уже в TRM 5.2 (и даже в более ранних редакциях), а не только в 5.7. Описание регистра 7.26: «Set the bit to add new outlink descriptors». Это штатная возможность именно классического ESP32.
+
+В том же регистровом блоке есть:
+- `SPI_DMA_CONTINUE` — включает continuous data TX/RX mode;
+- `SPI_DMA_TX_STOP` — останавливает передачу в этом режиме;
+- `SPI_OUTLINK_RESTART` — добавляет новые out_link descriptors;
+- `SPI_OUTLINK_START` — запускает обработку исходной цепочки.
+
+TRM 5.2 также говорит, что SPI DMA использует linked list, поддерживает burst и consecutive data transfer. Порядок запуска обычного DMA описан как подготовка DMA-регистров, настройка SPI controller и установка `SPI_USR`.
+
+Это существенно усиливает гипотезу потоковой архитектуры: у классического ESP32 явно предусмотрен режим непрерывного DMA TX/RX и отдельный механизм расширения out_link цепочки. Но пока не доказано, что конкретная комбинация `SPI_DMA_CONTINUE` + `SPI_OUTLINK_RESTART` удерживает SPI clock и MOSI непрерывными при пополнении цепочки во время активной передачи. Нужно выяснить, является ли continuous mode самостоятельным stream режимом или только продолжением DMA-подачи в пределах активной SPI operation, и как он взаимодействует с `SPI_USR`/MOSI bit length.
+
+Следующая проверка должна установить:
+1. Условия входа/выхода из `SPI_DMA_CONTINUE` и роль `SPI_DMA_TX_STOP`.
+2. Что именно завершает SPI operation: исчерпание DMA descriptors, достижение `SPI_MOSI_DLEN` или отдельное состояние SPI FSM.
+3. Когда безопасно менять tail descriptor и устанавливать `SPI_OUTLINK_RESTART`.
+4. Сохраняет ли SPI FSM непрерывные SCLK/MOSI при переходе к добавленному дескриптору.
+5. Есть ли ограничения continuous mode у SPI2/HSPI и SPI3/VSPI, которые доступны приложению, в отличие от SPI1.
+
+Источники:
+- ESP32 TRM 5.2, SPI DMA interface и регистры 7.25–7.27: https://espressif.com/sites/default/files/documentation/esp32_technical_reference_manual_en.pdf
+- В TRM 5.2: раздел 6.5 (SPI DMA Interface), строки о linked list / consecutive transfer; регистр SPI_DMA_CONF_REG — `SPI_DMA_CONTINUE`; регистр SPI_DMA_OUT_LINK_REG — `SPI_OUTLINK_RESTART`.
