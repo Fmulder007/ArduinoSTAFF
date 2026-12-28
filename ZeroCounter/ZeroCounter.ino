@@ -707,14 +707,17 @@ static void si5351init() {
 
   const uint32_t xtalHz = si5351ReferenceHz();
   si.set_xtal_freq(xtalHz);
-  si.set_freq(SI5351_CLK0_HZ);
 
-  // PLLB: XTAL * 26. P1 = 128 * 26 - 512 = 2816, P2 = 0, P3 = 1.
+  // PLLA и PLLB используют XTAL как вход, не CLKIN.
   OLED_WIRE.beginTransmission(0x60);
-  OLED_WIRE.write(15);             // PLLA и PLLB от XTAL, не от CLKIN.
+  OLED_WIRE.write(15);
   OLED_WIRE.write(0x00);
   OLED_WIRE.endTransmission();
 
+  // Сначала настраиваем PLL_A и CLK0 через библиотеку.
+  si.set_freq(SI5351_CLK0_HZ);
+
+  // PLLB: XTAL * 26. P1 = 128 * 26 - 512 = 2816, P2 = 0, P3 = 1.
   OLED_WIRE.beginTransmission(0x60);
   OLED_WIRE.write(34);             // PLLB: P3[15:8], P3[7:0], P1[17:16].
   OLED_WIRE.write(0x00);
