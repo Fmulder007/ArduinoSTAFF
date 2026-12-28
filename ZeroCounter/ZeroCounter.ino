@@ -5,6 +5,13 @@
   В версии 0.5.2 добавлено:
     - настройка допуска медианной отбраковки в тиках секундного интервала.
 
+  29.12.2026, 01:18 (UTC+10) — UD0DAB и Котик:
+    - CLK2 работает от XTAL через PLL_B ×26 и MultiSynth2 ÷26;
+    - CLK2 математически повторяет частоту кварца без прямого XTAL bypass;
+    - PLL_B и MultiSynth2 настраиваются регистрами из si5351init();
+    - CLK0 остаётся на PLL_A и корректируется через update_freq(0);
+    - CLK6/CLK7 переведены в Power Down для корпуса Si5351 10-MSOP.
+
   В версии 0.5.1 добавлено:
     - расчёт длительности измерительного окна от фактической частоты опоры;
     - вычисление индексов медианы из размера калибровочного буфера.
@@ -702,9 +709,58 @@ static void si5351init() {
   si.set_xtal_freq(xtalHz);
   si.set_freq(SI5351_CLK0_HZ);
 
-  si.clk2_xtal_enable(1);
-  si.out_enable(1, 0, 1);
+  // PLLB: XTAL * 26. P1 = 128 * 26 - 512 = 2816, P2 = 0, P3 = 1.
+  OLED_WIRE.beginTransmission(0x60);
+  OLED_WIRE.write(15);             // PLLA и PLLB от XTAL, не от CLKIN.
+  OLED_WIRE.write(0x00);
+  OLED_WIRE.endTransmission();
 
+  OLED_WIRE.beginTransmission(0x60);
+  OLED_WIRE.write(34);             // PLLB: P3[15:8], P3[7:0], P1[17:16].
+  OLED_WIRE.write(0x00);
+  OLED_WIRE.write(0x01);
+  OLED_WIRE.write(0x00);
+  OLED_WIRE.write(0x0B);           // P1[15:8] = 0x0B.
+  OLED_WIRE.write(0x00);           // P1[7:0].
+  OLED_WIRE.write(0x00);           // P3[19:16] | P2[19:16].
+  OLED_WIRE.write(0x00);           // P2[15:8].
+  OLED_WIRE.write(0x00);           // P2[7:0].
+  OLED_WIRE.endTransmission();
+
+  OLED_WIRE.beginTransmission(0x60);
+  OLED_WIRE.write(58);             // MultiSynth2: делитель 26, P1 = 0x0B00.
+  OLED_WIRE.write(0x00);
+  OLED_WIRE.write(0x01);
+  OLED_WIRE.write(0x00);
+  OLED_WIRE.write(0x0B);
+  OLED_WIRE.write(0x00);
+  OLED_WIRE.write(0x00);
+  OLED_WIRE.write(0x00);
+  OLED_WIRE.write(0x00);
+  OLED_WIRE.endTransmission();
+
+  // Si5351A в корпусе 10-MSOP: отключаем невыведенные CLK6 и CLK7.
+  OLED_WIRE.beginTransmission(0x60);
+  OLED_WIRE.write(22);
+  OLED_WIRE.write(0x80);           // CLK6_PDN = 1, FBA_INT = 0.
+  OLED_WIRE.endTransmission();
+
+  OLED_WIRE.beginTransmission(0x60);
+  OLED_WIRE.write(23);
+  OLED_WIRE.write(0xC0);           // CLK7_PDN = 1, FBB_INT = 1.
+  OLED_WIRE.endTransmission();
+
+  OLED_WIRE.beginTransmission(0x60);
+  OLED_WIRE.write(18);
+  OLED_WIRE.write(0x6F);           // CLK2: MS2 integer, PLLB, MS2, 8 mA.
+  OLED_WIRE.endTransmission();
+
+  OLED_WIRE.beginTransmission(0x60);
+  OLED_WIRE.write(177);
+  OLED_WIRE.write(0x80);           // Сброс только PLLB.
+  OLED_WIRE.endTransmission();
+
+  si.out_enable(1, 0, 1);          // CLK0 и CLK2 включены, CLK1 выключен.
   si5351AppliedXtalHz = xtalHz;
 }
 
