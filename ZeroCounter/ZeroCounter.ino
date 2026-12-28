@@ -47,6 +47,8 @@
 #include <EEPROM.h>
 #include <string.h>
 
+#include "si5351a.h"
+
 #include <hardware/gpio.h>
 #include <hardware/irq.h>
 #include <hardware/pwm.h>
@@ -61,6 +63,9 @@
 #define REF_DEFAULT_HZ    13000000UL
 #define REF_MIN_HZ         4000000UL
 #define REF_MAX_HZ        40000000UL
+
+// Частота генератора Si5351 на CLK0.
+#define SI5351_CLK0_HZ      7175000UL
 
 // Коэффициент внешнего прескалера на входе B.
 #define PRESCALER_K       1UL
@@ -118,6 +123,8 @@
 
 // Шина дисплея: I2C1 (GP14/GP15).
 #define OLED_WIRE          Wire1
+static Si5351 si(OLED_WIRE);
+
 #define PIN_OLED_SDA       14
 #define PIN_OLED_SCL       15
 #define OLED_I2C_ADDRESS   0x3C
@@ -673,6 +680,43 @@ static void updateGateReferenceCounts() {
   gGateReferenceCounts =
       (gWorkingReferenceMicroHz * GATE_MS + 500000000ULL) /
       1000000000ULL;
+}
+
+/*
+ * 28.12.2026 — UD0DAB и Котик: интеграция Si5351.
+ * Частота кварца для расчёта PLL_A берётся из рабочей опоры частотомера.
+ * GP9 продолжает измерять прямой сигнал кварца с CLK2.
+ */
+static uint32_t si5351ReferenceHz() {
+  return (uint32_t)((gWorkingReferenceMicroHz + REF_FREQ_SCALE / 2) /
+                    REF_FREQ_SCALE);
+}
+
+static uint32_t si5351AppliedXtalHz = 0;
+
+static void si5351init() {
+  si.setup(3, 3, 3);
+  si.cload(SI5351_CRYSTAL_LOAD_10PF);
+
+  const uint32_t xtalHz = si5351ReferenceHz();
+  si.set_xtal_freq(xtalHz);
+  si.set_freq(SI5351_CLK0_HZ);
+
+  si.clk2_xtal_enable(1);
+  si.out_enable(1, 0, 1);
+
+  si5351AppliedXtalHz = xtalHz;
+}
+
+static void si5351correction() {
+  const uint32_t xtalHz = si5351ReferenceHz();
+  if (xtalHz == si5351AppliedXtalHz) return;
+
+  si.set_xtal_freq(xtalHz);
+  si.set_power(0, SI5351_CLK_DRIVE_8MA);
+  si.set_freq(SI5351_CLK0_HZ);
+
+  si5351AppliedXtalHz = xtalHz;
 }
 
 // Состояние GPS-приёмника и NMEA.
@@ -1303,6 +1347,7 @@ void setup() {
 
   oledBegin();
   initFrequencyCounters();
+  si5351init();
 
   // GPS UART0: GP28 TX -> GPS RX, GPS TX -> GP29 RX.
   // Доступны приём NMEA и передача команд настройки GPS.
@@ -1398,6 +1443,7 @@ void loop() {
 
   // GPS-калибровка выполняется по фронтам 1PPS.
   gpsProcessPps();
+  si5351correction();
 
   // Первое окно после обнаружения сигнала полностью отбрасываем.
   if (measurementPending &&
