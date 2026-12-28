@@ -5,6 +5,12 @@
   В версии 0.5.2 добавлено:
     - настройка допуска медианной отбраковки в тиках секундного интервала.
 
+  29.12.2026, 02:29 (CET) — UD0DAB и Котик:
+    - добавлен исходящий USB CDC-поток NMEA через Serial;
+    - GPS по-прежнему принимается через Serial1;
+    - передача выполняется по завершении строки, до её разбора;
+    - строки пропускаются без ожидания, если USB не открыт или буфер занят.
+
   29.12.2026, 01:18 (UTC+10) — UD0DAB и Котик:
     - CLK2 работает от XTAL через PLL_B ×26 и MultiSynth2 ÷26;
     - CLK2 математически повторяет частоту кварца без прямого XTAL bypass;
@@ -1175,6 +1181,15 @@ static void gpsStartNmeaSentence() {
   gpsParserState = GPS_PARSER_NMEA;
 }
 
+static void gpsUsbNmeaWrite(const char *line, size_t len) {
+  if (!Serial.dtr()) return;
+  if (Serial.availableForWrite() < (int)(len + 2)) return;
+
+  Serial.write((const uint8_t *)line, len);
+  Serial.write('\r');
+  Serial.write('\n');
+}
+
 static void gpsProcessSerialByte(uint8_t value, uint32_t now) {
   switch (gpsParserState) {
     case GPS_PARSER_IDLE:
@@ -1196,6 +1211,7 @@ static void gpsProcessSerialByte(uint8_t value, uint32_t now) {
       } else if (value == '\n') {
         if (gpsLineLength > 0) {
           gpsLine[gpsLineLength] = '\0';
+          gpsUsbNmeaWrite(gpsLine, gpsLineLength);
           gpsParseSentence(gpsLine, now);
         }
         gpsLineLength = 0;
@@ -1401,6 +1417,9 @@ static void gpsProcessPps() {
 // ============================================================
 
 void setup() {
+  // USB CDC: исходящий диагностический поток NMEA.
+  Serial.begin(115200);
+
   // Считываем последнюю непосредственно измеренную частоту TCXO.
   EEPROM.begin(EEPROM_SIZE);
   applySavedReference();
