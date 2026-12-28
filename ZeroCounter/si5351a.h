@@ -1,6 +1,15 @@
 /*
- * 21.12.2026, 22:18 (+10:00) — UD0DAB и Котик добавили команду out_enable()
- * для оперативного включения и выключения выходов CLK0, CLK1 и CLK2.
+ * 28.12.2026, 10:54 (CET) — UD0DAB и Котик добавили режим CLK2_XTAL_BYPASS.
+ *
+ * Включение:  si.clk2_xtal_enable(1);
+ * Выключение: si.clk2_xtal_enable(0);
+ *
+ * Режим CLK2_XTAL_BYPASS напрямую выводит частоту кварца Si5351 на CLK2,
+ * минуя PLL и MultiSynth. Пока режим включён, штатные операции библиотеки
+ * могут пересчитывать и сохранять обычную конфигурацию CLK2, но не могут
+ * перезаписать регистр управления CLK2 (18) и нарушить прямой вывод кварца.
+ * При выключении режима последняя сохранённая штатная конфигурация CLK2
+ * автоматически восстанавливается.
  */
 
 // Full-featured library for Si5351
@@ -41,6 +50,8 @@ class Si5351 {
     uint8_t freq_rdiv[3] = {0, 0, 0};
     uint8_t power[3] = {SI5351_CLK_DRIVE_8MA, SI5351_CLK_DRIVE_8MA, SI5351_CLK_DRIVE_8MA};
     uint32_t freq[3] = {0, 0, 0};
+    bool clk2_xtal_mode = false;
+    uint8_t clk2_control = 0x80;
     uint32_t xtal_freq, freq_pll_b;
     uint8_t need_reset_pll;
 
@@ -68,6 +79,10 @@ class Si5351 {
 
     // 1 = разрешить выход, 0 = отключить выход (CLK0, CLK1, CLK2).
     void out_enable(uint8_t clk0, uint8_t clk1, uint8_t clk2);
+
+    // CLK2_XTAL_BYPASS: 1 — прямой вывод кварца на CLK2, 0 — возврат
+    // к последней штатной конфигурации CLK2.
+    void clk2_xtal_enable(uint8_t enable);
 
     // out xtal freq to CLK0
     void out_calibrate_freq();
