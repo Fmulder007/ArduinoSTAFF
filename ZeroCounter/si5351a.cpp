@@ -1,4 +1,18 @@
 /*
+ * 28.12.2026, 20:02 (UTC+10) — UD0DAB и Котик: выбор I²C-шины через TwoWire.
+ *
+ * Инициализация:
+ *   Si5351 si;        // по умолчанию Wire1 (I²C1)
+ *   Si5351 si(Wire);  // Wire — I²C0
+ *   Si5351 si(Wire1); // Wire1 — I²C1
+ *
+ * Выбранную шину инициализирует основной скетч до первого обращения к Si5351.
+ * Библиотека не вызывает begin(), setSDA(), setSCL() или setClock().
+ * Все транзакции выполняются через переданный объект TwoWire; поэтому Si5351
+ * и OLED могут совместно использовать одну шину при последовательных вызовах.
+ */
+
+/*
  * 28.12.2026, 10:54 (CET) — UD0DAB и Котик добавили режим CLK2_XTAL_BYPASS.
  *
  * Включение:  si.clk2_xtal_enable(1);
@@ -42,7 +56,7 @@
 
 #include <inttypes.h>
 #include "si5351a.h"
-#include "i2c.h"
+// I²C выполняется через TwoWire, переданный экземпляру Si5351.
 
 #define SI_CLK0_CONTROL 16      // Register definitions
 #define SI_CLK1_CONTROL 17
@@ -86,27 +100,27 @@ uint32_t Si5351::VCOFreq_Max = 600000000;
 uint32_t Si5351::VCOFreq_Min = 400000000;
 uint32_t Si5351::VCOFreq_Mid; // = 610000000;
 
-void si5351_write_reg(uint8_t reg, uint8_t data)
+void Si5351::si5351_write_reg(uint8_t reg, uint8_t data)
 {
-  i2c_begin_write(SI5351_I2C_ADDR);
-  i2c_write(reg);
-  i2c_write(data);
-  i2c_end();
+  i2c_bus.beginTransmission(SI5351_I2C_ADDR);
+  i2c_bus.write(reg);
+  i2c_bus.write(data);
+  i2c_bus.endTransmission();
 }
 
-void si5351_write_regs(uint8_t synth, uint32_t P1, uint32_t P2, uint32_t P3, uint8_t rDiv, bool divby4)
+void Si5351::si5351_write_regs(uint8_t synth, uint32_t P1, uint32_t P2, uint32_t P3, uint8_t rDiv, bool divby4)
 {
-  i2c_begin_write(SI5351_I2C_ADDR);
-  i2c_write(synth);
-  i2c_write(((uint8_t*)&P3)[1]);
-  i2c_write((uint8_t)P3);
-  i2c_write((((uint8_t*)&P1)[2] & 0x3) | rDiv | (divby4 ? 0x0C : 0x00));
-  i2c_write(((uint8_t*)&P1)[1]);
-  i2c_write((uint8_t)P1);
-  i2c_write(((P3 & 0x000F0000) >> 12) | ((P2 & 0x000F0000) >> 16));
-  i2c_write(((uint8_t*)&P2)[1]);
-  i2c_write((uint8_t)P2);
-  i2c_end();
+  i2c_bus.beginTransmission(SI5351_I2C_ADDR);
+  i2c_bus.write(synth);
+  i2c_bus.write(((uint8_t*)&P3)[1]);
+  i2c_bus.write((uint8_t)P3);
+  i2c_bus.write((((uint8_t*)&P1)[2] & 0x3) | rDiv | (divby4 ? 0x0C : 0x00));
+  i2c_bus.write(((uint8_t*)&P1)[1]);
+  i2c_bus.write((uint8_t)P1);
+  i2c_bus.write(((P3 & 0x000F0000) >> 12) | ((P2 & 0x000F0000) >> 16));
+  i2c_bus.write(((uint8_t*)&P2)[1]);
+  i2c_bus.write((uint8_t)P2);
+  i2c_bus.endTransmission();
 }
 
 // Set up MultiSynth with mult, num and denom
@@ -114,7 +128,7 @@ void si5351_write_regs(uint8_t synth, uint32_t P1, uint32_t P2, uint32_t P3, uin
 // num is 0..1,048,575 (0xFFFFF)
 // denom is 0..1,048,575 (0xFFFFF)
 //
-void si5351_setup_msynth_abc(uint8_t synth, uint8_t a, uint32_t b, uint32_t c, uint8_t rDiv)
+void Si5351::si5351_setup_msynth_abc(uint8_t synth, uint8_t a, uint32_t b, uint32_t c, uint8_t rDiv)
 {
   uint32_t t = 128 * b / c;
   si5351_write_regs(
@@ -131,7 +145,7 @@ void si5351_setup_msynth_abc(uint8_t synth, uint8_t a, uint32_t b, uint32_t c, u
 // Set up MultiSynth with integer divider and R divider
 // R divider is the bit value which is OR'ed onto the appropriate register, it is a #define in si5351a.h
 //
-void si5351_setup_msynth_int(uint8_t synth, uint32_t divider, uint8_t rDiv)
+void Si5351::si5351_setup_msynth_int(uint8_t synth, uint32_t divider, uint8_t rDiv)
 {
   // P2 = 0, P3 = 1 forces an integer value for the divider
   si5351_write_regs(
