@@ -39,10 +39,20 @@ static void setCarrier(uint32_t targetHz) {
   uint32_t bestA = 0;
   uint32_t bestB = 0;
 
-  uint64_t bestDen = n;
   uint64_t d0 = I2S_CLOCK_HZ;
   uint64_t t0 = (uint64_t)targetHz * n;
   uint64_t bestErr = (d0 >= t0) ? (d0 - t0) : (t0 - d0);
+  uint64_t bestDen = n;
+
+  // Проверяем также соседний целый делитель N+1.
+  uint64_t den1 = (uint64_t)n + 1;
+  uint64_t t1 = (uint64_t)targetHz * den1;
+  uint64_t err1 = (d0 >= t1) ? (d0 - t1) : (t1 - d0);
+  if (err1 * bestDen < bestErr * den1) {
+    bestN = n + 1;
+    bestErr = err1;
+    bestDen = den1;
+  }
 
   for (uint32_t a = 1; a <= 63; ++a) {
     uint32_t b = (uint32_t)(((uint64_t)rem * a + targetHz / 2) / targetHz);
