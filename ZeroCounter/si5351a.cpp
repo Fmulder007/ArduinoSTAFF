@@ -1,6 +1,15 @@
 /*
- * 21.12.2026, 22:18 (+10:00) — UD0DAB и Котик добавили команду out_enable()
- * для оперативного включения и выключения выходов CLK0, CLK1 и CLK2.
+ * 28.12.2026, 10:54 (CET) — UD0DAB и Котик добавили режим CLK2_XTAL_BYPASS.
+ *
+ * Включение:  si.clk2_xtal_enable(1);
+ * Выключение: si.clk2_xtal_enable(0);
+ *
+ * Режим CLK2_XTAL_BYPASS напрямую выводит частоту кварца Si5351 на CLK2,
+ * минуя PLL и MultiSynth. Пока режим включён, штатные операции библиотеки
+ * могут пересчитывать и сохранять обычную конфигурацию CLK2, но не могут
+ * перезаписать регистр управления CLK2 (18) и нарушить прямой вывод кварца.
+ * При выключении режима последняя сохранённая штатная конфигурация CLK2
+ * автоматически восстанавливается.
  */
 
 /*
@@ -156,15 +165,42 @@ void Si5351::setup(uint8_t power0, uint8_t power1, uint8_t power2)
   power[0] = power0;
   power[1] = power1;
   power[2] = power2;
-  si5351_write_reg(SI_CLK0_CONTROL, 0x80);
-  si5351_write_reg(SI_CLK1_CONTROL, 0x80);
-  si5351_write_reg(SI_CLK2_CONTROL, 0x80);
+  set_control(0, 0x80);
+  set_control(1, 0x80);
+  set_control(2, 0x80);
   si5351_write_reg(SI_OUTPUT_ENABLE_CONTROL, 0x00);
+
+  // Повторный setup() не должен отключать прямой вывод кварца на CLK2.
+  if (clk2_xtal_mode)
+    si5351_write_reg(SI_CLK2_CONTROL, power[2]);
 
   
 
   VCOFreq_Mid = (VCOFreq_Min + VCOFreq_Max) >> 1;
 }
+void Si5351::set_control(uint8_t clk_num, uint8_t ctrl)
+{
+  if (clk_num == 2) {
+    clk2_control = ctrl;
+    if (clk2_xtal_mode) return;
+  }
+
+  si5351_write_reg(SI_CLK0_CONTROL + clk_num, ctrl);
+}
+
+void Si5351::clk2_xtal_enable(uint8_t enable)
+{
+  if (enable) {
+    if (!clk2_xtal_mode) {
+      clk2_xtal_mode = true;
+      si5351_write_reg(SI_CLK2_CONTROL, power[2]);
+    }
+  } else if (clk2_xtal_mode) {
+    clk2_xtal_mode = false;
+    si5351_write_reg(SI_CLK2_CONTROL, clk2_control);
+  }
+}
+
 void Si5351::out_enable(uint8_t clk0, uint8_t clk1, uint8_t clk2)
 {
   uint8_t disable_mask = 0;
@@ -247,7 +283,7 @@ uint8_t Si5351::set_freq(uint32_t f0)
 
 void Si5351::disable_out(uint8_t clk_num)
 {
-  si5351_write_reg(SI_CLK0_CONTROL + clk_num, 0x80);
+  set_control(clk_num, 0x80);
   freq_div[clk_num] = 0;
 }
 
@@ -258,9 +294,9 @@ uint8_t Si5351::is_freq_ok(uint8_t clk_num)
 
 void Si5351::out_calibrate_freq()
 {
-  si5351_write_reg(SI_CLK0_CONTROL, power[0]);
-  si5351_write_reg(SI_CLK1_CONTROL, power[1]);
-  si5351_write_reg(SI_CLK2_CONTROL, power[2]);
+  set_control(0, power[0]);
+  set_control(1, power[1]);
+  set_control(2, power[2]);
   si5351_write_reg(SI_SYNTH_MS_0 + 2, 0);
   si5351_write_reg(SI_SYNTH_MS_1 + 2, 0);
   si5351_write_reg(SI_SYNTH_MS_2 + 2, 0);
@@ -301,7 +337,7 @@ void Si5351::update_freq(uint8_t clk_num)
 
   if (divider != freq_div[clk_num] || rdiv != freq_rdiv[clk_num]) {
     si5351_setup_msynth_int(SI_SYNTH_MS_0 + clk_num * 8, divider, R_DIV(rdiv));
-    si5351_write_reg(SI_CLK0_CONTROL + clk_num, 0x4C | power[clk_num] | (clk_num ? SI_CLK_SRC_PLL_B : SI_CLK_SRC_PLL_A));
+    set_control(clk_num, 0x4C | power[clk_num] | (clk_num ? SI_CLK_SRC_PLL_B : SI_CLK_SRC_PLL_A));
     freq_div[clk_num] = divider;
     freq_rdiv[clk_num] = rdiv;
     need_reset_pll |= (clk_num ? SI_PLL_RESET_B : SI_PLL_RESET_A);
@@ -371,7 +407,7 @@ void Si5351::update_freq12(uint8_t freq1_changed)
       num = (uint64_t)(freq_pll_b % ff) * FRAC_DENOM / ff;
 
       si5351_setup_msynth_abc(SI_SYNTH_MS_2, divider, num, (num ? FRAC_DENOM : 1), R_DIV(rdiv));
-      si5351_write_reg(SI_CLK2_CONTROL, (num ? 0x0C : 0x4C) | power[2] | SI_CLK_SRC_PLL_B);
+      set_control(2, (num ? 0x0C : 0x4C) | power[2] | SI_CLK_SRC_PLL_B);
       freq_div[2] = 1; // non zero for correct enable/disable CLK2
     }
   } else if (freq[2]) {
@@ -399,7 +435,7 @@ void Si5351::update_freq12(uint8_t freq1_changed)
 
     if (divider != freq_div[2] || rdiv != freq_rdiv[2]) {
       si5351_setup_msynth_int(SI_SYNTH_MS_2, divider, R_DIV(rdiv));
-      si5351_write_reg(SI_CLK2_CONTROL, 0x4C | power[2] | SI_CLK_SRC_PLL_B);
+      set_control(2, 0x4C | power[2] | SI_CLK_SRC_PLL_B);
       freq_div[2] = divider;
       freq_rdiv[2] = rdiv;
       need_reset_pll |= SI_PLL_RESET_B;
