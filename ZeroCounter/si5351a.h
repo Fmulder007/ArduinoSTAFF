@@ -1,4 +1,18 @@
 /*
+ * 28.12.2026, 20:02 (UTC+10) — UD0DAB и Котик: выбор I²C-шины через TwoWire.
+ *
+ * Инициализация:
+ *   Si5351 si;        // по умолчанию Wire1 (I²C1)
+ *   Si5351 si(Wire);  // Wire — I²C0
+ *   Si5351 si(Wire1); // Wire1 — I²C1
+ *
+ * Выбранную шину инициализирует основной скетч до первого обращения к Si5351.
+ * Библиотека не вызывает begin(), setSDA(), setSCL() или setClock().
+ * Все транзакции выполняются через переданный объект TwoWire; поэтому Si5351
+ * и OLED могут совместно использовать одну шину при последовательных вызовах.
+ */
+
+/*
  * 28.12.2026, 10:54 (CET) — UD0DAB и Котик добавили режим CLK2_XTAL_BYPASS.
  *
  * Включение:  si.clk2_xtal_enable(1);
@@ -22,6 +36,7 @@
 #ifndef SI5351A_H
 #define SI5351A_H
 
+#include <Wire.h>
 #include <inttypes.h>
 
 #define SI5351_CLK_DRIVE_2MA  0
@@ -46,6 +61,7 @@
 
 class Si5351 {
   private:
+    TwoWire &i2c_bus;
     uint16_t freq_div[3] = {0, 0, 0};
     uint8_t freq_rdiv[3] = {0, 0, 0};
     uint8_t power[3] = {SI5351_CLK_DRIVE_8MA, SI5351_CLK_DRIVE_8MA, SI5351_CLK_DRIVE_8MA};
@@ -58,6 +74,12 @@ class Si5351 {
 
     static uint32_t VCOFreq_Mid;
 
+    void si5351_write_reg(uint8_t reg, uint8_t data);
+    void si5351_write_regs(uint8_t synth, uint32_t P1, uint32_t P2,
+                           uint32_t P3, uint8_t rDiv, bool divby4);
+    void si5351_setup_msynth_abc(uint8_t synth, uint8_t a,
+                                 uint32_t b, uint32_t c, uint8_t rDiv);
+    void si5351_setup_msynth_int(uint8_t synth, uint32_t divider, uint8_t rDiv);
     void si5351_setup_msynth(uint8_t synth, uint32_t pll_freq);
 
     void update_freq12(uint8_t freq1_changed);
@@ -70,7 +92,8 @@ class Si5351 {
     static uint32_t VCOFreq_Max;
     static uint32_t VCOFreq_Min;
 
-    Si5351() {
+    // По умолчанию используется Wire1; для I²C0 передать Wire.
+    explicit Si5351(TwoWire &wire = Wire1) : i2c_bus(wire) {
       xtal_freq = 270000000;
     }
 
