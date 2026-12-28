@@ -23,9 +23,9 @@
 #include "soc/soc.h"
 
 static const uint32_t I2S_CLOCK_HZ = 160000000UL;
-static const uint32_t RF_MIN_HZ = 1000000UL;
-static const uint32_t RF_MAX_HZ = 30000000UL;
-static const uint32_t SWEEP_TIME_MS = 60000UL;
+static const uint32_t RF_MIN_HZ = 7175000UL;
+static const uint32_t RF_MAX_HZ = 7177000UL;
+static const uint32_t SWEEP_TIME_MS = 1000UL;
 
 static uint32_t sweepStartMs;
 
@@ -87,7 +87,7 @@ static void startClockOut() {
   periph_module_reset(PERIPH_I2S0_MODULE);
 
   // CLK_OUT1 source = I2S0_CLK.
-  REG_SET_FIELD(PIN_CTRL, PIN_CTRL_CLK1, 0);
+  REG_SET_FIELD(PIN_CTRL, CLK_OUT1, 0);
   PIN_FUNC_SELECT(PERIPHS_IO_MUX_GPIO0_U, FUNC_GPIO0_CLK_OUT1);
 
   // Enable I2S clock generator. No TX/RX channel and no DMA are started.
@@ -107,6 +107,7 @@ void setup() {
   Serial.println("1 MHz -> 30 MHz in 60 seconds, repeating");
 
   sweepStartMs = millis();
+  //setCarrier(7175000);
 }
 
 void loop() {
@@ -117,7 +118,7 @@ void loop() {
   }
 
   uint32_t targetHz = RF_MIN_HZ +
-      (uint32_t)(((uint64_t)(RF_MAX_HZ - RF_MIN_HZ) * elapsed) / SWEEP_TIME_MS);
+                      (uint32_t)(((uint64_t)(RF_MAX_HZ - RF_MIN_HZ) * elapsed) / SWEEP_TIME_MS);
 
   setCarrier(targetHz);
   delay(1);
