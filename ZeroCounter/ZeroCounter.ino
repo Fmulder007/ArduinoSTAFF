@@ -918,6 +918,8 @@ static uint64_t gSavedReferenceMicroHz =
     (uint64_t)REF_DEFAULT_HZ * REF_FREQ_SCALE;
 
 static MenuId gCurrentMenu = MENU_COUNTER;
+static bool gClk0EditMode = false;
+static uint32_t gClk0EditLastActivityMs = 0;
 static uint8_t gClk0EditPosition = CLK0_DEFAULT_EDIT_POSITION; // 0...7 — разряды, 8 — мощность.
 
 static uint32_t gClk0FrequencyHz = SI5351_CLK0_DEFAULT_HZ;
@@ -1089,234 +1091,71 @@ static void menuProcessInput(uint32_t now) {
   if (longPress) {
     gCurrentMenu =
         (MenuId)(((uint8_t)gCurrentMenu + 1U) % MENU_COUNT);
+    gClk0EditMode = false;
     return;
   }
 
-  switch (gCurrentMenu) {
-    case MENU_COUNTER:
-      break;
+  if (gCurrentMenu != MENU_CLK0) {
+    return;
+  }
 
-    case MENU_CLK0:
-      if (shortPress) {
-        gClk0EditPosition =
-            (uint8_t)((gClk0EditPosition + 1U) % 9U);
+  // В режиме просмотра вращение игнорируется.
+  // Первое короткое нажатие только включает редактирование.
+  if (!gClk0EditMode) {
+    if (shortPress) {
+      gClk0EditMode = true;
+      gClk0EditLastActivityMs = now;
+    }
+    return;
+  }
+
+  if (shortPress) {
+    gClk0EditPosition =
+        (uint8_t)((gClk0EditPosition + 1U) % 9U);
+    gClk0EditLastActivityMs = now;
+    clk0MarkSettingsChanged(now);
+  }
+
+  if (steps != 0) {
+    gClk0EditLastActivityMs = now;
+
+    if (gClk0EditPosition < 8U) {
+      uint32_t newFrequency = gClk0FrequencyHz;
+      const int8_t direction = (steps > 0) ? 1 : -1;
+      const int16_t count = (steps > 0) ? steps : -(int16_t)steps;
+
+      for (int16_t i = 0; i < count; ++i) {
+        newFrequency = clk0StepFrequency(
+            newFrequency, clk0EditSteps[gClk0EditPosition], direction);
+      }
+
+      if (newFrequency != gClk0FrequencyHz) {
+        gClk0FrequencyHz = newFrequency;
+        si.set_freq(gClk0FrequencyHz);
         clk0MarkSettingsChanged(now);
       }
+    } else {
+      int16_t newPower = (int16_t)gClk0PowerLevel + steps;
 
-      if (steps == 0) break;
+      if (newPower < 0) newPower = 0;
+      if (newPower > 3) newPower = 3;
 
-      if (gClk0EditPosition < 8U) {
-        uint32_t newFrequency = gClk0FrequencyHz;
-        const int8_t direction = (steps > 0) ? 1 : -1;
-        const int16_t count = (steps > 0) ? steps : -(int16_t)steps;
-
-        for (int16_t i = 0; i < count; ++i) {
-          newFrequency = clk0StepFrequency(
-              newFrequency, clk0EditSteps[gClk0EditPosition], direction);
-        }
-
-        if (newFrequency != gClk0FrequencyHz) {
-          gClk0FrequencyHz = newFrequency;
-          si.set_freq(gClk0FrequencyHz);
-          clk0MarkSettingsChanged(now);
-        }
-      } else {
-        int16_t newPower = (int16_t)gClk0PowerLevel + steps;
-
-        if (newPower < 0) newPower = 0;
-        if (newPower > 3) newPower = 3;
-
-        if ((uint8_t)newPower != gClk0PowerLevel) {
-          gClk0PowerLevel = (uint8_t)newPower;
-          si.set_power(0, gClk0PowerLevel);
-          si.set_freq(gClk0FrequencyHz);
-          clk0MarkSettingsChanged(now);
-        }
+      if ((uint8_t)newPower != gClk0PowerLevel) {
+        gClk0PowerLevel = (uint8_t)newPower;
+        si.set_power(0, gClk0PowerLevel);
+        si.set_freq(gClk0FrequencyHz);
+        clk0MarkSettingsChanged(now);
       }
-      break;
-
-    default:
-      break;
-  }
-}
-
-// Состояние GPS-приёмника и NMEA.
-static char gpsLine[128];
-static size_t gpsLineLength = 0;
-static bool gpsGgaSeen = false;
-static bool gpsRmcSeen = false;
-static bool gpsGgaValid = false;
-static bool gpsRmcValid = false;
-static uint32_t gpsGgaLastMs = 0;
-static uint32_t gpsRmcLastMs = 0;
-static bool gpsDataValid = false;
-
-static bool gpsReceiverPresent = false;
-static uint32_t gpsLastResponseMs = 0;
-static uint32_t gpsLastPollMs = 0;
-
-// Запрос UBX-MON-VER (проверка присутствия без ожидания спутников).
-static const uint8_t gpsVersionPollPacket[8] = {
-  0xB5, 0x62, 0x0A, 0x04, 0x00, 0x00, 0x0E, 0x34
-};
-static uint8_t gpsPollTxIndex = 0;
-static bool gpsPollTxActive = false;
-
-// Общий потоковый разбор NMEA и UBX без выделения большого буфера.
-enum GpsParserState : uint8_t {
-  GPS_PARSER_IDLE,
-  GPS_PARSER_NMEA,
-  GPS_PARSER_UBX_SYNC2,
-  GPS_PARSER_UBX_HEADER,
-  GPS_PARSER_UBX_PAYLOAD,
-  GPS_PARSER_UBX_CKA,
-  GPS_PARSER_UBX_CKB
-};
-
-static GpsParserState gpsParserState = GPS_PARSER_IDLE;
-static uint8_t gpsUbxHeaderIndex = 0;
-static uint8_t gpsUbxClass = 0;
-static uint8_t gpsUbxId = 0;
-static uint16_t gpsUbxPayloadLength = 0;
-static uint16_t gpsUbxPayloadRemaining = 0;
-static uint8_t gpsUbxChecksumA = 0;
-static uint8_t gpsUbxChecksumB = 0;
-static uint8_t gpsUbxReceivedChecksumA = 0;
-
-// GPS-калибровка TCXO по отдельным секундным интервалам PPS.
-static uint32_t gpsProcessedPpsSequence = 0;
-static bool gpsCalibrationActive = false;
-static uint64_t gpsCalibrationLastReference = 0;
-static uint32_t gpsCalibrationSamples[GPS_CALIBRATION_BUFFER_SIZE];
-static uint32_t gpsCalibrationSortBuffer[GPS_CALIBRATION_BUFFER_SIZE];
-static uint16_t gpsCalibrationSampleCount = 0;
-static uint16_t gpsCalibrationWriteIndex = 0;
-
-static void resetGpsCalibration() {
-  gpsCalibrationActive = false;
-  gpsCalibrationSampleCount = 0;
-  gpsCalibrationWriteIndex = 0;
-}
-
-// Сортировка копии буфера методом Шелла. Выполняется только после
-// заполнения окна и затем один раз на каждый новый секундный образец.
-static void sortGpsCalibrationSamples() {
-  for (uint16_t gap = GPS_CALIBRATION_BUFFER_SIZE / 2U;
-       gap > 0;
-       gap /= 2U) {
-    for (uint16_t i = gap; i < GPS_CALIBRATION_BUFFER_SIZE; ++i) {
-      const uint32_t value = gpsCalibrationSortBuffer[i];
-      uint16_t j = i;
-
-      while (j >= gap &&
-             gpsCalibrationSortBuffer[j - gap] > value) {
-        gpsCalibrationSortBuffer[j] =
-            gpsCalibrationSortBuffer[j - gap];
-        j -= gap;
-      }
-
-      gpsCalibrationSortBuffer[j] = value;
-    }
-  }
-}
-
-// Добавляет один полноценный секундный интервал.
-// До заполнения буфера рабочая частота остаётся прежней.
-static void addGpsCalibrationSample(uint32_t intervalTicks) {
-  gpsCalibrationSamples[gpsCalibrationWriteIndex] = intervalTicks;
-
-  ++gpsCalibrationWriteIndex;
-  if (gpsCalibrationWriteIndex >= GPS_CALIBRATION_BUFFER_SIZE) {
-    gpsCalibrationWriteIndex = 0;
-  }
-
-  if (gpsCalibrationSampleCount < GPS_CALIBRATION_BUFFER_SIZE) {
-    ++gpsCalibrationSampleCount;
-  }
-
-  if (gpsCalibrationSampleCount < GPS_CALIBRATION_BUFFER_SIZE) {
-    return;
-  }
-
-  memcpy(gpsCalibrationSortBuffer,
-         gpsCalibrationSamples,
-         sizeof(gpsCalibrationSamples));
-  sortGpsCalibrationSamples();
-
-  // Медиана определяется по размеру буфера.
-  // Храним её удвоенной, чтобы не терять половину тика.
-  const uint16_t medianCenter = GPS_CALIBRATION_BUFFER_SIZE / 2U;
-  uint64_t medianTwice;
-
-  if ((GPS_CALIBRATION_BUFFER_SIZE & 1U) == 0) {
-    // Для чётного размера медиана — среднее двух центральных элементов.
-    medianTwice =
-        (uint64_t)gpsCalibrationSortBuffer[medianCenter - 1U] +
-        (uint64_t)gpsCalibrationSortBuffer[medianCenter];
-  } else {
-    // Для нечётного размера медиана совпадает с центральным элементом.
-    medianTwice =
-        (uint64_t)gpsCalibrationSortBuffer[medianCenter] * 2ULL;
-  }
-  const uint64_t rejectDistanceTwice =
-      (uint64_t)GPS_MEDIAN_REJECT_TICKS * 2ULL;
-
-  uint64_t acceptedTicksSum = 0;
-  uint16_t acceptedCount = 0;
-
-  for (uint16_t i = 0; i < GPS_CALIBRATION_BUFFER_SIZE; ++i) {
-    const uint64_t sampleTwice =
-        (uint64_t)gpsCalibrationSamples[i] * 2ULL;
-    const uint64_t distanceTwice =
-        (sampleTwice >= medianTwice) ?
-            (sampleTwice - medianTwice) :
-            (medianTwice - sampleTwice);
-
-    if (distanceTwice <= rejectDistanceTwice) {
-      acceptedTicksSum += gpsCalibrationSamples[i];
-      ++acceptedCount;
     }
   }
 
-  if (acceptedCount > 0) {
-    // Среднее оставшихся образцов с округлением до ближайшего микроГц.
-    // GPS_CALIBRATION_BUFFER_SIZE * 40,000,000 * 1,000,000 укладывается в uint64_t.
-    gWorkingReferenceMicroHz =
-        (acceptedTicksSum * REF_FREQ_SCALE + acceptedCount / 2U) /
-        acceptedCount;
-    updateGateReferenceCounts();
+  // По десятисекундному таймауту снова показываем только значения.
+  // Незавершённое сохранение продолжит ждать безопасного простоя GP7.
+  if (gClk0EditMode &&
+      (uint32_t)(now - gClk0EditLastActivityMs) >=
+          CLK0_SETTINGS_SAVE_DELAY_MS) {
+    gClk0EditMode = false;
   }
-}
-
-// ------------------------------------------------------------
-// EEPROM: хранится абсолютная измеренная частота TCXO в микроГц.
-// Старый формат (поправка относительно 13 МГц) не попадает в допустимый
-// диапазон и автоматически заменяется частотой по умолчанию.
-// ------------------------------------------------------------
-
-static uint64_t absoluteDifferenceUint64(uint64_t a, uint64_t b) {
-  return (a >= b) ? (a - b) : (b - a);
-}
-
-static void applySavedReference() {
-  const uint64_t minimumReferenceMicroHz =
-      (uint64_t)REF_MIN_HZ * REF_FREQ_SCALE;
-  const uint64_t maximumReferenceMicroHz =
-      (uint64_t)REF_MAX_HZ * REF_FREQ_SCALE;
-
-  uint64_t savedReferenceMicroHz = 0;
-  EEPROM.get(EEPROM_REFERENCE_ADDR, savedReferenceMicroHz);
-
-  // Диапазон 4...40 МГц также отбрасывает пустую EEPROM и старый формат.
-  if (savedReferenceMicroHz < minimumReferenceMicroHz ||
-      savedReferenceMicroHz > maximumReferenceMicroHz) {
-    savedReferenceMicroHz =
-        (uint64_t)REF_DEFAULT_HZ * REF_FREQ_SCALE;
-  }
-
-  gSavedReferenceMicroHz = savedReferenceMicroHz;
-  gWorkingReferenceMicroHz = savedReferenceMicroHz;
-  updateGateReferenceCounts();
 }
 
 static void loadClk0Settings() {
@@ -1937,7 +1776,7 @@ void loop() {
   // Каждый индикатор использует её только при своём активном условии.
   const bool blinkNeeded =
       measuring || measurementPending || gpsDataValid ||
-      gCurrentMenu == MENU_CLK0;
+      gClk0EditMode;
 
   if (blinkNeeded) {
     if (!blinkPhaseActive) {
@@ -2014,15 +1853,17 @@ void loop() {
     const uint32_t menuFrequency =
         clk0Menu ? gClk0FrequencyHz : displayedFrequencyHz;
     const int8_t selectedDigit =
-        (clk0Menu && gClk0EditPosition < 8U) ?
+        (clk0Menu && gClk0EditMode && gClk0EditPosition < 8U) ?
             (int8_t)(gClk0EditPosition + 1U) : -1;
 
     oledShowMenu(gCurrentMenu,
                  menuFrequency,
                  selectedDigit,
-                 clk0Menu && gClk0EditPosition < 8U && !blinkPhaseOn,
+                 clk0Menu && gClk0EditMode &&
+                     gClk0EditPosition < 8U && !blinkPhaseOn,
                  gClk0PowerLevel,
-                 clk0Menu && gClk0EditPosition == 8U && !blinkPhaseOn,
+                 clk0Menu && gClk0EditMode &&
+                     gClk0EditPosition == 8U && !blinkPhaseOn,
                  (measuring || measurementPending) && blinkPhaseOn,
                  gpsReceiverPresent,
                  gpsDataValid && blinkPhaseOn,
