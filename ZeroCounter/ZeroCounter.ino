@@ -942,7 +942,7 @@ static void oledShowGpsMenu(bool coordinatesValid,
   oledDrawText(longitudeText, 16, 9);
 
   // Нижняя строка: 2. CNT SAT Vxx Uxx.
-  oledDrawText("2.", 4, 25);
+  oledDrawText("2", 4, 25);
   if (showSaveDot) {
     oledFillRect(10, 30, 2, 2);
   }
@@ -1985,7 +1985,7 @@ static void gpsSendVersionPoll(uint32_t now) {
 
 static void gpsUpdateValidity(uint32_t now) {
   if (gpsGsvLastMs != 0 &&
-      (uint32_t)(now - gpsGsvLastMs) > GPS_VALID_TIMEOUT_MS) {
+      (uint32_t)(now - gpsGsvLastMs) > GPS_POLL_TIMEOUT_MS) {
     gpsSatellitesVisible = 0;
     gpsGsvLastMs = 0;
   }
