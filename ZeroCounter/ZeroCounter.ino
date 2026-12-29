@@ -1,6 +1,11 @@
 /*
   ZeroCounter — частотомер для Waveshare RP2040-Zero
-  Версия 0.5.2
+  Версия 0.5.3
+
+  В версии 0.5.3 добавлено:
+    - независимый опрос энкодера EC-11 на GP10/GP11/GP12;
+    - настраиваемое число квадратурных переходов на один щелчок;
+    - неблокирующее событие нажатия кнопки с подавлением дребезга.
 
   В версии 0.5.2 добавлено:
     - настройка допуска медианной отбраковки в тиках секундного интервала.
@@ -86,6 +91,14 @@
 // Высота OLED SSD1306: 32 или 64 пикселя.
 #define OLED_HEIGHT        32
 
+// EC-11: число квадратурных переходов на один механический щелчок.
+#define ENCODER_STEPS_PER_CLICK       4
+#define ENCODER_BUTTON_DEBOUNCE_MS   25UL
+
+#if (ENCODER_STEPS_PER_CLICK < 1) || (ENCODER_STEPS_PER_CLICK > 32767)
+  #error "ENCODER_STEPS_PER_CLICK must be in range 1...32767"
+#endif
+
 // Ориентировочная длительность опорного окна, мс.
 #define GATE_MS           100UL
 
@@ -155,6 +168,11 @@ static Si5351 si(OLED_WIRE);
 #define PIN_GPS_UART_TX    28
 #define PIN_GPS_UART_RX    29
 
+// Энкодер EC-11: A, B и кнопка; общий контакт подключается к GND.
+#define PIN_ENCODER_A      10
+#define PIN_ENCODER_B      11
+#define PIN_ENCODER_SW     12
+
 // Период обновления индикации и тайм-аут пропадания импульсов.
 #define DISPLAY_INTERVAL_MS  100UL
 #define SIGNAL_TIMEOUT_MS    100UL
@@ -166,6 +184,105 @@ static_assert((PIN_REFERENCE & 1u) == 1u,
               "PIN_REFERENCE must be a PWM channel B pin");
 static_assert(PIN_INPUT_B != PIN_REFERENCE,
               "Input and reference must use different pins");
+
+// ============================================================
+// ЭНКОДЕР EC-11
+// ============================================================
+
+// Таблица квадратурных переходов: +1 для последовательности
+// 00 -> 01 -> 11 -> 10 -> 00, -1 для обратного направления.
+static const int8_t encoderTransitionTable[16] = {
+   0,  1, -1,  0,
+  -1,  0,  0,  1,
+   1,  0,  0, -1,
+   0, -1,  1,  0
+};
+
+static uint8_t encoderPreviousAB = 0;
+static int16_t encoderTransitionCount = 0;
+static int8_t encoderPendingSteps = 0;
+
+static bool encoderButtonRawPressed = false;
+static bool encoderButtonStablePressed = false;
+static bool encoderButtonPressEvent = false;
+static uint32_t encoderButtonRawChangeMs = 0;
+
+static void encoderInit() {
+  pinMode(PIN_ENCODER_A, INPUT_PULLUP);
+  pinMode(PIN_ENCODER_B, INPUT_PULLUP);
+  pinMode(PIN_ENCODER_SW, INPUT_PULLUP);
+
+  encoderPreviousAB =
+      ((uint8_t)digitalRead(PIN_ENCODER_A) << 1) |
+      (uint8_t)digitalRead(PIN_ENCODER_B);
+
+  encoderTransitionCount = 0;
+  encoderPendingSteps = 0;
+
+  encoderButtonRawPressed = (digitalRead(PIN_ENCODER_SW) == LOW);
+  encoderButtonStablePressed = encoderButtonRawPressed;
+  encoderButtonPressEvent = false;
+  encoderButtonRawChangeMs = millis();
+}
+
+// Вызывается из loop(): без delay(), ожиданий и прерываний.
+static void encoderUpdate(uint32_t now) {
+  const uint8_t currentAB =
+      ((uint8_t)digitalRead(PIN_ENCODER_A) << 1) |
+      (uint8_t)digitalRead(PIN_ENCODER_B);
+
+  if (currentAB != encoderPreviousAB) {
+    const uint8_t transition =
+        (uint8_t)((encoderPreviousAB << 2) | currentAB);
+    const int8_t direction = encoderTransitionTable[transition];
+
+    if (direction != 0) {
+      encoderTransitionCount += direction;
+
+      if (encoderTransitionCount >= ENCODER_STEPS_PER_CLICK) {
+        encoderTransitionCount -= ENCODER_STEPS_PER_CLICK;
+        if (encoderPendingSteps < 127) ++encoderPendingSteps;
+      } else if (encoderTransitionCount <= -ENCODER_STEPS_PER_CLICK) {
+        encoderTransitionCount += ENCODER_STEPS_PER_CLICK;
+        if (encoderPendingSteps > -127) --encoderPendingSteps;
+      }
+    } else {
+      // Недопустимый переход сразу через два состояния: теряем
+      // только незавершённый щелчок, не создавая ложного шага.
+      encoderTransitionCount = 0;
+    }
+
+    encoderPreviousAB = currentAB;
+  }
+
+  const bool rawPressed = (digitalRead(PIN_ENCODER_SW) == LOW);
+
+  if (rawPressed != encoderButtonRawPressed) {
+    encoderButtonRawPressed = rawPressed;
+    encoderButtonRawChangeMs = now;
+  } else if (rawPressed != encoderButtonStablePressed &&
+             (uint32_t)(now - encoderButtonRawChangeMs) >=
+                 ENCODER_BUTTON_DEBOUNCE_MS) {
+    encoderButtonStablePressed = rawPressed;
+    if (encoderButtonStablePressed) {
+      encoderButtonPressEvent = true;
+    }
+  }
+}
+
+// Забирает накопленное число щелчков: отрицательное/положительное направление.
+int8_t encoderTakeSteps() {
+  const int8_t steps = encoderPendingSteps;
+  encoderPendingSteps = 0;
+  return steps;
+}
+
+// Забирает событие одного устойчивого нажатия кнопки.
+bool encoderTakeButtonPress() {
+  const bool pressed = encoderButtonPressEvent;
+  encoderButtonPressEvent = false;
+  return pressed;
+}
 
 // ============================================================
 // АППАРАТНЫЕ СЧЁТЧИКИ PWM
@@ -1429,6 +1546,8 @@ void setup() {
   // USB CDC: исходящий диагностический поток NMEA.
   Serial.begin(115200);
 
+  encoderInit();
+
   // Считываем последнюю непосредственно измеренную частоту TCXO.
   EEPROM.begin(EEPROM_SIZE);
   applySavedReference();
@@ -1472,6 +1591,8 @@ void setup() {
 
 void loop() {
   const uint32_t now = millis();
+
+  encoderUpdate(now);
 
   // NMEA и UBX разбираются потоково, без ожидания и динамической памяти.
   gpsReadSerial(now);
