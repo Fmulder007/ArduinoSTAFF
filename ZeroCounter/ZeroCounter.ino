@@ -1158,6 +1158,185 @@ static void menuProcessInput(uint32_t now) {
   }
 }
 
+// Состояние GPS-приёмника и NMEA.
+static char gpsLine[128];
+static size_t gpsLineLength = 0;
+static bool gpsGgaSeen = false;
+static bool gpsRmcSeen = false;
+static bool gpsGgaValid = false;
+static bool gpsRmcValid = false;
+static uint32_t gpsGgaLastMs = 0;
+static uint32_t gpsRmcLastMs = 0;
+static bool gpsDataValid = false;
+
+static bool gpsReceiverPresent = false;
+static uint32_t gpsLastResponseMs = 0;
+static uint32_t gpsLastPollMs = 0;
+
+// Запрос UBX-MON-VER (проверка присутствия без ожидания спутников).
+static const uint8_t gpsVersionPollPacket[8] = {
+  0xB5, 0x62, 0x0A, 0x04, 0x00, 0x00, 0x0E, 0x34
+};
+static uint8_t gpsPollTxIndex = 0;
+static bool gpsPollTxActive = false;
+
+// Общий потоковый разбор NMEA и UBX без выделения большого буфера.
+enum GpsParserState : uint8_t {
+  GPS_PARSER_IDLE,
+  GPS_PARSER_NMEA,
+  GPS_PARSER_UBX_SYNC2,
+  GPS_PARSER_UBX_HEADER,
+  GPS_PARSER_UBX_PAYLOAD,
+  GPS_PARSER_UBX_CKA,
+  GPS_PARSER_UBX_CKB
+};
+
+static GpsParserState gpsParserState = GPS_PARSER_IDLE;
+static uint8_t gpsUbxHeaderIndex = 0;
+static uint8_t gpsUbxClass = 0;
+static uint8_t gpsUbxId = 0;
+static uint16_t gpsUbxPayloadLength = 0;
+static uint16_t gpsUbxPayloadRemaining = 0;
+static uint8_t gpsUbxChecksumA = 0;
+static uint8_t gpsUbxChecksumB = 0;
+static uint8_t gpsUbxReceivedChecksumA = 0;
+
+// GPS-калибровка TCXO по отдельным секундным интервалам PPS.
+static uint32_t gpsProcessedPpsSequence = 0;
+static bool gpsCalibrationActive = false;
+static uint64_t gpsCalibrationLastReference = 0;
+static uint32_t gpsCalibrationSamples[GPS_CALIBRATION_BUFFER_SIZE];
+static uint32_t gpsCalibrationSortBuffer[GPS_CALIBRATION_BUFFER_SIZE];
+static uint16_t gpsCalibrationSampleCount = 0;
+static uint16_t gpsCalibrationWriteIndex = 0;
+
+static void resetGpsCalibration() {
+  gpsCalibrationActive = false;
+  gpsCalibrationSampleCount = 0;
+  gpsCalibrationWriteIndex = 0;
+}
+
+// Сортировка копии буфера методом Шелла. Выполняется только после
+// заполнения окна и затем один раз на каждый новый секундный образец.
+static void sortGpsCalibrationSamples() {
+  for (uint16_t gap = GPS_CALIBRATION_BUFFER_SIZE / 2U;
+       gap > 0;
+       gap /= 2U) {
+    for (uint16_t i = gap; i < GPS_CALIBRATION_BUFFER_SIZE; ++i) {
+      const uint32_t value = gpsCalibrationSortBuffer[i];
+      uint16_t j = i;
+
+      while (j >= gap &&
+             gpsCalibrationSortBuffer[j - gap] > value) {
+        gpsCalibrationSortBuffer[j] =
+            gpsCalibrationSortBuffer[j - gap];
+        j -= gap;
+      }
+
+      gpsCalibrationSortBuffer[j] = value;
+    }
+  }
+}
+
+// Добавляет один полноценный секундный интервал.
+// До заполнения буфера рабочая частота остаётся прежней.
+static void addGpsCalibrationSample(uint32_t intervalTicks) {
+  gpsCalibrationSamples[gpsCalibrationWriteIndex] = intervalTicks;
+
+  ++gpsCalibrationWriteIndex;
+  if (gpsCalibrationWriteIndex >= GPS_CALIBRATION_BUFFER_SIZE) {
+    gpsCalibrationWriteIndex = 0;
+  }
+
+  if (gpsCalibrationSampleCount < GPS_CALIBRATION_BUFFER_SIZE) {
+    ++gpsCalibrationSampleCount;
+  }
+
+  if (gpsCalibrationSampleCount < GPS_CALIBRATION_BUFFER_SIZE) {
+    return;
+  }
+
+  memcpy(gpsCalibrationSortBuffer,
+         gpsCalibrationSamples,
+         sizeof(gpsCalibrationSamples));
+  sortGpsCalibrationSamples();
+
+  // Медиана определяется по размеру буфера.
+  // Храним её удвоенной, чтобы не терять половину тика.
+  const uint16_t medianCenter = GPS_CALIBRATION_BUFFER_SIZE / 2U;
+  uint64_t medianTwice;
+
+  if ((GPS_CALIBRATION_BUFFER_SIZE & 1U) == 0) {
+    // Для чётного размера медиана — среднее двух центральных элементов.
+    medianTwice =
+        (uint64_t)gpsCalibrationSortBuffer[medianCenter - 1U] +
+        (uint64_t)gpsCalibrationSortBuffer[medianCenter];
+  } else {
+    // Для нечётного размера медиана совпадает с центральным элементом.
+    medianTwice =
+        (uint64_t)gpsCalibrationSortBuffer[medianCenter] * 2ULL;
+  }
+  const uint64_t rejectDistanceTwice =
+      (uint64_t)GPS_MEDIAN_REJECT_TICKS * 2ULL;
+
+  uint64_t acceptedTicksSum = 0;
+  uint16_t acceptedCount = 0;
+
+  for (uint16_t i = 0; i < GPS_CALIBRATION_BUFFER_SIZE; ++i) {
+    const uint64_t sampleTwice =
+        (uint64_t)gpsCalibrationSamples[i] * 2ULL;
+    const uint64_t distanceTwice =
+        (sampleTwice >= medianTwice) ?
+            (sampleTwice - medianTwice) :
+            (medianTwice - sampleTwice);
+
+    if (distanceTwice <= rejectDistanceTwice) {
+      acceptedTicksSum += gpsCalibrationSamples[i];
+      ++acceptedCount;
+    }
+  }
+
+  if (acceptedCount > 0) {
+    // Среднее оставшихся образцов с округлением до ближайшего микроГц.
+    // GPS_CALIBRATION_BUFFER_SIZE * 40,000,000 * 1,000,000 укладывается в uint64_t.
+    gWorkingReferenceMicroHz =
+        (acceptedTicksSum * REF_FREQ_SCALE + acceptedCount / 2U) /
+        acceptedCount;
+    updateGateReferenceCounts();
+  }
+}
+
+// ------------------------------------------------------------
+// EEPROM: хранится абсолютная измеренная частота TCXO в микроГц.
+// Старый формат (поправка относительно 13 МГц) не попадает в допустимый
+// диапазон и автоматически заменяется частотой по умолчанию.
+// ------------------------------------------------------------
+
+static uint64_t absoluteDifferenceUint64(uint64_t a, uint64_t b) {
+  return (a >= b) ? (a - b) : (b - a);
+}
+
+static void applySavedReference() {
+  const uint64_t minimumReferenceMicroHz =
+      (uint64_t)REF_MIN_HZ * REF_FREQ_SCALE;
+  const uint64_t maximumReferenceMicroHz =
+      (uint64_t)REF_MAX_HZ * REF_FREQ_SCALE;
+
+  uint64_t savedReferenceMicroHz = 0;
+  EEPROM.get(EEPROM_REFERENCE_ADDR, savedReferenceMicroHz);
+
+  // Диапазон 4...40 МГц также отбрасывает пустую EEPROM и старый формат.
+  if (savedReferenceMicroHz < minimumReferenceMicroHz ||
+      savedReferenceMicroHz > maximumReferenceMicroHz) {
+    savedReferenceMicroHz =
+        (uint64_t)REF_DEFAULT_HZ * REF_FREQ_SCALE;
+  }
+
+  gSavedReferenceMicroHz = savedReferenceMicroHz;
+  gWorkingReferenceMicroHz = savedReferenceMicroHz;
+  updateGateReferenceCounts();
+}
+
 static void loadClk0Settings() {
   uint32_t savedFrequency = SI5351_CLK0_DEFAULT_HZ;
   uint8_t savedPower = SI5351_CLK0_DEFAULT_POWER;
