@@ -89,6 +89,8 @@
 #define SI5351_CLK0_DEFAULT_POWER 3U
 #define EEPROM_CLK0_FREQUENCY_ADDR 8
 #define EEPROM_CLK0_POWER_ADDR     12
+#define EEPROM_CLK0_POSITION_ADDR  13
+#define CLK0_DEFAULT_EDIT_POSITION 4U
 #define CLK0_SETTINGS_SAVE_DELAY_MS 10000UL
 #define ENCODER_LONG_PRESS_MS       1000UL
 
@@ -916,12 +918,13 @@ static uint64_t gSavedReferenceMicroHz =
     (uint64_t)REF_DEFAULT_HZ * REF_FREQ_SCALE;
 
 static MenuId gCurrentMenu = MENU_COUNTER;
-static uint8_t gClk0EditPosition = 0; // 0...7 — разряды, 8 — мощность.
+static uint8_t gClk0EditPosition = CLK0_DEFAULT_EDIT_POSITION; // 0...7 — разряды, 8 — мощность.
 
 static uint32_t gClk0FrequencyHz = SI5351_CLK0_DEFAULT_HZ;
 static uint8_t gClk0PowerLevel = SI5351_CLK0_DEFAULT_POWER;
 static uint32_t gSavedClk0FrequencyHz = SI5351_CLK0_DEFAULT_HZ;
 static uint8_t gSavedClk0PowerLevel = SI5351_CLK0_DEFAULT_POWER;
+static uint8_t gSavedClk0EditPosition = CLK0_DEFAULT_EDIT_POSITION;
 static bool gClk0SettingsSaved = false;
 static bool gClk0SettingsDirty = false;
 static uint32_t gClk0SettingsLastChangeMs = 0;
@@ -1047,7 +1050,8 @@ static const uint32_t clk0EditSteps[8] = {
 static void clk0MarkSettingsChanged(uint32_t now) {
   gClk0SettingsDirty =
       (gClk0FrequencyHz != gSavedClk0FrequencyHz) ||
-      (gClk0PowerLevel != gSavedClk0PowerLevel);
+      (gClk0PowerLevel != gSavedClk0PowerLevel) ||
+      (gClk0EditPosition != gSavedClk0EditPosition);
 
   if (gClk0SettingsDirty) {
     gClk0SettingsLastChangeMs = now;
@@ -1096,6 +1100,7 @@ static void menuProcessInput(uint32_t now) {
       if (shortPress) {
         gClk0EditPosition =
             (uint8_t)((gClk0EditPosition + 1U) % 9U);
+        clk0MarkSettingsChanged(now);
       }
 
       if (steps == 0) break;
@@ -1317,25 +1322,43 @@ static void applySavedReference() {
 static void loadClk0Settings() {
   uint32_t savedFrequency = SI5351_CLK0_DEFAULT_HZ;
   uint8_t savedPower = SI5351_CLK0_DEFAULT_POWER;
+  uint8_t savedPosition = 0xFF;
+  bool settingsValid = true;
 
   EEPROM.get(EEPROM_CLK0_FREQUENCY_ADDR, savedFrequency);
   EEPROM.get(EEPROM_CLK0_POWER_ADDR, savedPower);
+  EEPROM.get(EEPROM_CLK0_POSITION_ADDR, savedPosition);
 
   if (savedFrequency < SI5351_CLK0_MIN_HZ ||
-      savedFrequency > SI5351_CLK0_MAX_HZ ||
-      savedPower > 3U) {
-    gClk0FrequencyHz = SI5351_CLK0_DEFAULT_HZ;
-    gClk0PowerLevel = SI5351_CLK0_DEFAULT_POWER;
-    gClk0SettingsSaved = false;
-  } else {
-    gClk0FrequencyHz = savedFrequency;
-    gClk0PowerLevel = savedPower;
-    gClk0SettingsSaved = true;
+      savedFrequency > SI5351_CLK0_MAX_HZ) {
+    savedFrequency = SI5351_CLK0_DEFAULT_HZ;
+    settingsValid = false;
   }
+
+  if (savedPower > 3U) {
+    savedPower = SI5351_CLK0_DEFAULT_POWER;
+    settingsValid = false;
+  }
+
+  if (savedPosition <= 8U) {
+    gClk0EditPosition = savedPosition;
+  } else {
+    // Новая/стёртая ячейка EEPROM: заводской разряд 1 кГц.
+    gClk0EditPosition = CLK0_DEFAULT_EDIT_POSITION;
+    settingsValid = false;
+  }
+
+  gClk0FrequencyHz = savedFrequency;
+  gClk0PowerLevel = savedPower;
 
   gSavedClk0FrequencyHz = gClk0FrequencyHz;
   gSavedClk0PowerLevel = gClk0PowerLevel;
-  gClk0SettingsDirty = false;
+  gSavedClk0EditPosition =
+      (savedPosition <= 8U) ? savedPosition : 0xFF;
+
+  gClk0SettingsSaved = settingsValid;
+  gClk0SettingsDirty = !settingsValid;
+  gClk0SettingsLastChangeMs = millis();
 }
 
 static void resetCountersAfterFlashWrite() {
@@ -1447,10 +1470,12 @@ static void clk0TrySaveSettings(uint32_t now) {
 
   EEPROM.put(EEPROM_CLK0_FREQUENCY_ADDR, gClk0FrequencyHz);
   EEPROM.put(EEPROM_CLK0_POWER_ADDR, gClk0PowerLevel);
+  EEPROM.put(EEPROM_CLK0_POSITION_ADDR, gClk0EditPosition);
   EEPROM.commit();
 
   gSavedClk0FrequencyHz = gClk0FrequencyHz;
   gSavedClk0PowerLevel = gClk0PowerLevel;
+  gSavedClk0EditPosition = gClk0EditPosition;
   gClk0SettingsDirty = false;
   gClk0SettingsSaved = true;
 
