@@ -92,6 +92,13 @@
 #define CLK0_SETTINGS_SAVE_DELAY_MS 10000UL
 #define ENCODER_LONG_PRESS_MS       1000UL
 
+// Номера экранов: новые меню добавляются сюда и в обработчики switch.
+enum MenuId : uint8_t {
+  MENU_COUNTER = 0,
+  MENU_CLK0 = 1,
+  MENU_COUNT = 2
+};
+
 // Коэффициент внешнего прескалера на входе B.
 #define PRESCALER_K       1UL
 
@@ -823,7 +830,7 @@ static void oledDrawReference(uint64_t referenceMicroHz, int referenceY) {
   }
 }
 
-static void oledShowMenu(uint8_t menuId,
+static void oledShowMenu(MenuId menuId,
                          uint32_t frequencyHz,
                          int8_t selectedDigit,
                          bool selectedInverted,
@@ -850,14 +857,14 @@ static void oledShowMenu(uint8_t menuId,
                          selectedInverted, frequencyY);
 
   switch (menuId) {
-    case 1: {
-      oledDrawText("CLK0 Power Level", 10, middleY);
+    case MENU_CLK0: {
+      oledDrawText("CLK0 Power Level", 13, middleY);
       const char levelText[2] = {(char)('0' + powerLevel), '\0'};
-      oledDrawText(levelText, 106, middleY, powerInverted);
+      oledDrawText(levelText, 109, middleY, powerInverted);
       break;
     }
 
-    case 0:
+    case MENU_COUNTER:
     default:
       oledDrawReference(referenceMicroHz, middleY);
       break;
@@ -907,13 +914,6 @@ static uint64_t gWorkingReferenceMicroHz =
     (uint64_t)REF_DEFAULT_HZ * REF_FREQ_SCALE;
 static uint64_t gSavedReferenceMicroHz =
     (uint64_t)REF_DEFAULT_HZ * REF_FREQ_SCALE;
-
-// Меню расширяется добавлением новых пунктов в этот enum и renderer switch.
-enum MenuId : uint8_t {
-  MENU_COUNTER = 0,
-  MENU_CLK0 = 1,
-  MENU_COUNT = 2
-};
 
 static MenuId gCurrentMenu = MENU_COUNTER;
 static uint8_t gClk0EditPosition = 0; // 0...7 — разряды, 8 — мощность.
@@ -1862,7 +1862,8 @@ void setup() {
   oledShowMenu(MENU_COUNTER, 0, -1, false,
                gClk0PowerLevel, false,
                false, false, false,
-               gWorkingReferenceMicroHz, true);
+               gWorkingReferenceMicroHz,
+               gClk0SettingsSaved && !gClk0SettingsDirty);
 }
 
 // ============================================================
@@ -1993,7 +1994,7 @@ void loop() {
         (clk0Menu && gClk0EditPosition < 8U) ?
             (int8_t)(gClk0EditPosition + 1U) : -1;
 
-    oledShowMenu((uint8_t)gCurrentMenu,
+    oledShowMenu(gCurrentMenu,
                  menuFrequency,
                  selectedDigit,
                  clk0Menu && gClk0EditPosition < 8U && !blinkPhaseOn,
@@ -2003,6 +2004,6 @@ void loop() {
                  gpsReceiverPresent,
                  gpsDataValid && blinkPhaseOn,
                  gWorkingReferenceMicroHz,
-                 !clk0Menu || (gClk0SettingsSaved && !gClk0SettingsDirty));
+                 gClk0SettingsSaved && !gClk0SettingsDirty);
   }
 }
