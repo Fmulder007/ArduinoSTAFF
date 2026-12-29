@@ -1,11 +1,11 @@
 /*
   ZeroCounter — частотомер для Waveshare RP2040-Zero
-  Версия 0.5.3
+  Версия 0.6.0
 
-  В версии 0.5.3 добавлено:
-    - независимый опрос энкодера EC-11 на GP10/GP11/GP12;
-    - настраиваемое число квадратурных переходов на один щелчок;
-    - неблокирующее событие нажатия кнопки с подавлением дребезга.
+  В версии 0.6.0 добавлено:
+    - меню 0: частотомер, меню 1: управление генератором CLK0;
+    - настройка частоты CLK0 и мощности энкодером;
+    - восстановление и отложенное сохранение настроек CLK0 в EEPROM.
 
   В версии 0.5.2 добавлено:
     - настройка допуска медианной отбраковки в тиках секундного интервала.
@@ -82,8 +82,15 @@
 #define REF_MIN_HZ         4000000UL
 #define REF_MAX_HZ        40000000UL
 
-// Частота генератора Si5351 на CLK0.
-#define SI5351_CLK0_HZ      7175000UL
+// Настройки генератора Si5351 на CLK0.
+#define SI5351_CLK0_DEFAULT_HZ  7175000UL
+#define SI5351_CLK0_MIN_HZ       100000UL
+#define SI5351_CLK0_MAX_HZ   300000000UL
+#define SI5351_CLK0_DEFAULT_POWER 3U
+#define EEPROM_CLK0_FREQUENCY_ADDR 8
+#define EEPROM_CLK0_POWER_ADDR     12
+#define CLK0_SETTINGS_SAVE_DELAY_MS 10000UL
+#define ENCODER_LONG_PRESS_MS       1000UL
 
 // Коэффициент внешнего прескалера на входе B.
 #define PRESCALER_K       1UL
@@ -205,7 +212,10 @@ static int8_t encoderPendingSteps = 0;
 static bool encoderButtonRawPressed = false;
 static bool encoderButtonStablePressed = false;
 static bool encoderButtonPressEvent = false;
+static bool encoderButtonLongPressEvent = false;
+static bool encoderButtonLongPressHandled = true;
 static uint32_t encoderButtonRawChangeMs = 0;
+static uint32_t encoderButtonPressStartMs = 0;
 
 static void encoderInit() {
   pinMode(PIN_ENCODER_A, INPUT_PULLUP);
@@ -222,7 +232,10 @@ static void encoderInit() {
   encoderButtonRawPressed = (digitalRead(PIN_ENCODER_SW) == LOW);
   encoderButtonStablePressed = encoderButtonRawPressed;
   encoderButtonPressEvent = false;
+  encoderButtonLongPressEvent = false;
+  encoderButtonLongPressHandled = true;
   encoderButtonRawChangeMs = millis();
+  encoderButtonPressStartMs = encoderButtonRawChangeMs;
 }
 
 // Вызывается из loop(): без delay(), ожиданий и прерываний.
@@ -247,8 +260,6 @@ static void encoderUpdate(uint32_t now) {
         if (encoderPendingSteps > -127) --encoderPendingSteps;
       }
     } else {
-      // Недопустимый переход сразу через два состояния: теряем
-      // только незавершённый щелчок, не создавая ложного шага.
       encoderTransitionCount = 0;
     }
 
@@ -260,27 +271,48 @@ static void encoderUpdate(uint32_t now) {
   if (rawPressed != encoderButtonRawPressed) {
     encoderButtonRawPressed = rawPressed;
     encoderButtonRawChangeMs = now;
-  } else if (rawPressed != encoderButtonStablePressed &&
-             (uint32_t)(now - encoderButtonRawChangeMs) >=
-                 ENCODER_BUTTON_DEBOUNCE_MS) {
+  }
+
+  if (rawPressed != encoderButtonStablePressed &&
+      (uint32_t)(now - encoderButtonRawChangeMs) >=
+          ENCODER_BUTTON_DEBOUNCE_MS) {
     encoderButtonStablePressed = rawPressed;
+
     if (encoderButtonStablePressed) {
+      encoderButtonPressStartMs = now;
+      encoderButtonLongPressHandled = false;
+    } else if (!encoderButtonLongPressHandled) {
       encoderButtonPressEvent = true;
     }
+  }
+
+  if (encoderButtonStablePressed && encoderButtonRawPressed &&
+      !encoderButtonLongPressHandled &&
+      (uint32_t)(now - encoderButtonPressStartMs) >=
+          ENCODER_LONG_PRESS_MS) {
+    encoderButtonLongPressEvent = true;
+    encoderButtonLongPressHandled = true;
   }
 }
 
 // Забирает накопленное число щелчков: отрицательное/положительное направление.
-int8_t encoderTakeSteps() {
+static int8_t encoderTakeSteps() {
   const int8_t steps = encoderPendingSteps;
   encoderPendingSteps = 0;
   return steps;
 }
 
-// Забирает событие одного устойчивого нажатия кнопки.
-bool encoderTakeButtonPress() {
+// Забирает событие короткого нажатия, сформированное после отпускания.
+static bool encoderTakeButtonPress() {
   const bool pressed = encoderButtonPressEvent;
   encoderButtonPressEvent = false;
+  return pressed;
+}
+
+// Забирает событие длинного нажатия (один раз после 1 секунды).
+static bool encoderTakeLongPress() {
+  const bool pressed = encoderButtonLongPressEvent;
+  encoderButtonLongPressEvent = false;
   return pressed;
 }
 
@@ -509,6 +541,14 @@ static const uint8_t glyphN[5] = {0x7F, 0x04, 0x08, 0x10, 0x7F};
 static const uint8_t glyphT[5] = {0x01, 0x01, 0x7F, 0x01, 0x01};
 static const uint8_t glyphS[5] = {0x26, 0x49, 0x49, 0x49, 0x32};
 static const uint8_t glyphA[5] = {0x7E, 0x11, 0x11, 0x11, 0x7E};
+static const uint8_t glyphL[5] = {0x7F, 0x40, 0x40, 0x40, 0x40};
+static const uint8_t glyphK[5] = {0x7F, 0x08, 0x14, 0x22, 0x41};
+static const uint8_t glyphP[5] = {0x7F, 0x09, 0x09, 0x09, 0x06};
+static const uint8_t glyphO[5] = {0x3E, 0x41, 0x41, 0x41, 0x3E};
+static const uint8_t glyphW[5] = {0x7F, 0x20, 0x18, 0x20, 0x7F};
+static const uint8_t glyphE[5] = {0x7F, 0x49, 0x49, 0x49, 0x41};
+static const uint8_t glyphR[5] = {0x7F, 0x09, 0x19, 0x29, 0x46};
+static const uint8_t glyphV[5] = {0x07, 0x18, 0x60, 0x18, 0x07};
 
 static void oledCommandList(const uint8_t *commands, size_t count) {
   OLED_WIRE.beginTransmission(OLED_I2C_ADDRESS);
@@ -589,6 +629,8 @@ static void oledDrawDigit(uint8_t digit, int x, int y, uint8_t scale) {
 }
 
 static const uint8_t *oledGlyph(char c) {
+  if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+
   if (c >= '0' && c <= '9') {
     return digitFont[(uint8_t)(c - '0')];
   }
@@ -601,6 +643,14 @@ static const uint8_t *oledGlyph(char c) {
     case 'T': return glyphT;
     case 'S': return glyphS;
     case 'A': return glyphA;
+    case 'L': return glyphL;
+    case 'K': return glyphK;
+    case 'P': return glyphP;
+    case 'O': return glyphO;
+    case 'W': return glyphW;
+    case 'E': return glyphE;
+    case 'R': return glyphR;
+    case 'V': return glyphV;
     default:  return nullptr;
   }
 }
@@ -612,6 +662,37 @@ static void oledClearPixel(int x, int y) {
 
   oledBuffer[x + (y >> 3) * 128] &=
       (uint8_t)~(1u << (y & 7));
+}
+
+static void oledDrawLargeDigit(uint8_t digit, int x, int y,
+                                  uint8_t scale, bool inverted) {
+  if (digit > 9) return;
+
+  if (inverted) {
+    oledFillRect(x, y, 5 * scale, 7 * scale);
+  }
+
+  for (uint8_t column = 0; column < 5; ++column) {
+    const uint8_t bits = digitFont[digit][column];
+
+    for (uint8_t row = 0; row < 7; ++row) {
+      if (bits & (1u << row)) {
+        if (inverted) {
+          for (uint8_t sx = 0; sx < scale; ++sx) {
+            for (uint8_t sy = 0; sy < scale; ++sy) {
+              oledClearPixel(x + column * scale + sx,
+                             y + row * scale + sy);
+            }
+          }
+        } else {
+          oledFillRect(x + column * scale,
+                       y + row * scale,
+                       scale,
+                       scale);
+        }
+      }
+    }
+  }
 }
 
 static void oledDrawText(const char *text, int x, int y,
@@ -668,24 +749,10 @@ static void oledFlush() {
   }
 }
 
-static void oledShowFrequency(uint32_t frequencyHz,
-                              bool countInverted,
-                              bool gpsPresent,
-                              bool gpsInverted,
-                              uint64_t referenceMicroHz) {
-  oledClear();
-
-#if OLED_HEIGHT == 32
-  const int frequencyY = 0;
-  const int statusY = 16;
-  const int referenceY = 25;
-#else
-  const int frequencyY = 5;
-  const int statusY = 34;
-  const int referenceY = 48;
-#endif
-
-  // Девять цифр основной частоты всегда остаются на одном месте.
+static void oledDrawLargeFrequency(uint32_t frequencyHz,
+                                   int8_t selectedDigit,
+                                   bool selectedInverted,
+                                   int frequencyY) {
   char digits[10];
 
   for (int i = 8; i >= 0; --i) {
@@ -697,27 +764,24 @@ static void oledShowFrequency(uint32_t frequencyHz,
   int x = 5;
 
   for (uint8_t i = 0; i < 9; ++i) {
-    oledDrawDigit((uint8_t)(digits[i] - '0'), x, frequencyY, 2);
-    x += 12;
+    const uint8_t digit = (uint8_t)(digits[i] - '0');
 
-    if (i == 2 || i == 5) {
-      x += 6;
+    if ((int8_t)i == selectedDigit && selectedInverted) {
+      oledDrawLargeDigit(digit, x, frequencyY, 2, true);
+    } else {
+      oledDrawDigit(digit, x, frequencyY, 2);
     }
-  }
 
-  // CNT и SAT используют одну фазу мигания, но включаются независимо.
-  oledDrawText("CNT", 4, statusY, countInverted);
-  if (gpsPresent) {
-    oledDrawText("SAT", 34, statusY, gpsInverted);
+    x += 12;
+    if (i == 2 || i == 5) x += 6;
   }
+}
 
-  // Нижняя строка показывает скорректированную частоту опоры
-  // с шестью знаками после точки. Значение берётся напрямую в микроГц.
+static void oledDrawReference(uint64_t referenceMicroHz, int referenceY) {
   const uint64_t referenceHz = referenceMicroHz / REF_FREQ_SCALE;
   uint32_t referenceFraction =
       (uint32_t)(referenceMicroHz % REF_FREQ_SCALE);
 
-  // Сохраняем цифры целой части в обратном порядке.
   char reversed[12];
   uint8_t digitCount = 0;
   uint64_t integerPart = referenceHz;
@@ -727,15 +791,11 @@ static void oledShowFrequency(uint32_t frequencyHz,
     integerPart /= 10ULL;
   } while (integerPart && digitCount < sizeof(reversed));
 
-  // Ширина: цифры с обычными интервалами, небольшие
-  // дополнительные промежутки между группами тысяч,
-  // плюс место для точки размером 2x2 пикселя.
   const uint8_t groupCount = (digitCount - 1) / 3;
   const int textWidth =
       (int)(6 * (digitCount + 6) - 1 + groupCount * 2 + 2);
   int referenceX = (128 - textWidth) / 2;
 
-  // Целая часть с разделением троек разрядов.
   for (int i = (int)digitCount - 1; i >= 0; --i) {
     if (i < (int)digitCount - 1 && ((i + 1) % 3) == 0) {
       referenceX += 2;
@@ -746,12 +806,10 @@ static void oledShowFrequency(uint32_t frequencyHz,
     referenceX += 6;
   }
 
-  // Десятичная точка в нижней части строки.
   referenceX += 1;
   oledFillRect(referenceX - 1, referenceY + 5, 2, 2);
   referenceX += 2;
 
-  // Ровно шесть цифр дробной части, включая ведущие нули.
   uint32_t fractionalDivisor = 100000UL;
 
   for (uint8_t i = 0; i < 6; ++i) {
@@ -763,6 +821,60 @@ static void oledShowFrequency(uint32_t frequencyHz,
     referenceX += 6;
     fractionalDivisor /= 10UL;
   }
+}
+
+static void oledShowMenu(uint8_t menuId,
+                         uint32_t frequencyHz,
+                         int8_t selectedDigit,
+                         bool selectedInverted,
+                         uint8_t powerLevel,
+                         bool powerInverted,
+                         bool countInverted,
+                         bool gpsPresent,
+                         bool gpsInverted,
+                         uint64_t referenceMicroHz,
+                         bool showSaveDot) {
+  oledClear();
+
+#if OLED_HEIGHT == 32
+  const int frequencyY = 0;
+  const int middleY = 16;
+  const int bottomY = 25;
+#else
+  const int frequencyY = 5;
+  const int middleY = 34;
+  const int bottomY = 48;
+#endif
+
+  oledDrawLargeFrequency(frequencyHz, selectedDigit,
+                         selectedInverted, frequencyY);
+
+  switch (menuId) {
+    case 1: {
+      oledDrawText("CLK0 Power Level", 10, middleY);
+      const char levelText[2] = {(char)('0' + powerLevel), '\0'};
+      oledDrawText(levelText, 106, middleY, powerInverted);
+      break;
+    }
+
+    case 0:
+    default:
+      oledDrawReference(referenceMicroHz, middleY);
+      break;
+  }
+
+  const char menuText[2] = {(char)('0' + menuId), '\0'};
+  oledDrawText(menuText, 4, bottomY);
+
+  if (showSaveDot) {
+    oledFillRect(10, bottomY + 5, 2, 2);
+  }
+
+  oledDrawText("CNT", 20, bottomY, countInverted);
+  if (gpsPresent) {
+    oledDrawText("SAT", 50, bottomY, gpsInverted);
+  }
+
   oledFlush();
 }
 
@@ -795,6 +907,24 @@ static uint64_t gWorkingReferenceMicroHz =
     (uint64_t)REF_DEFAULT_HZ * REF_FREQ_SCALE;
 static uint64_t gSavedReferenceMicroHz =
     (uint64_t)REF_DEFAULT_HZ * REF_FREQ_SCALE;
+
+// Меню расширяется добавлением новых пунктов в этот enum и renderer switch.
+enum MenuId : uint8_t {
+  MENU_COUNTER = 0,
+  MENU_CLK0 = 1,
+  MENU_COUNT = 2
+};
+
+static MenuId gCurrentMenu = MENU_COUNTER;
+static uint8_t gClk0EditPosition = 0; // 0...7 — разряды, 8 — мощность.
+
+static uint32_t gClk0FrequencyHz = SI5351_CLK0_DEFAULT_HZ;
+static uint8_t gClk0PowerLevel = SI5351_CLK0_DEFAULT_POWER;
+static uint32_t gSavedClk0FrequencyHz = SI5351_CLK0_DEFAULT_HZ;
+static uint8_t gSavedClk0PowerLevel = SI5351_CLK0_DEFAULT_POWER;
+static bool gClk0SettingsSaved = false;
+static bool gClk0SettingsDirty = false;
+static uint32_t gClk0SettingsLastChangeMs = 0;
 static uint64_t gGateReferenceCounts =
     ((uint64_t)REF_DEFAULT_HZ * REF_FREQ_SCALE * GATE_MS +
      500000000ULL) / 1000000000ULL;
@@ -879,7 +1009,7 @@ static void si5351clk2init(uint8_t multiplier) {
 }
 
 static void si5351init() {
-  si.setup(3, 3, 3);
+  si.setup(gClk0PowerLevel, 3, 3);
   si.cload(SI5351_CRYSTAL_LOAD_10PF);
 
   const uint32_t xtalHz = si5351ReferenceHz();
@@ -892,7 +1022,7 @@ static void si5351init() {
   OLED_WIRE.endTransmission();
 
   // Сначала настраиваем PLL_A и CLK0 через библиотеку.
-  si.set_freq(SI5351_CLK0_HZ);
+  si.set_freq(gClk0FrequencyHz);
 
   si5351clk2init(26);
 
@@ -909,6 +1039,102 @@ static void si5351correction() {
   si.update_freq(0);
 
   si5351AppliedXtalHz = xtalHz;
+}
+
+static const uint32_t clk0EditSteps[8] = {
+  10000000UL, 1000000UL, 100000UL, 10000UL,
+  1000UL, 100UL, 10UL, 1UL
+};
+
+static void clk0MarkSettingsChanged(uint32_t now) {
+  gClk0SettingsDirty =
+      (gClk0FrequencyHz != gSavedClk0FrequencyHz) ||
+      (gClk0PowerLevel != gSavedClk0PowerLevel);
+
+  if (gClk0SettingsDirty) {
+    gClk0SettingsLastChangeMs = now;
+  }
+}
+
+static uint32_t clk0StepFrequency(uint32_t frequency, uint32_t step,
+                                  int8_t direction) {
+  uint64_t nextFrequency;
+
+  if (direction > 0) {
+    nextFrequency = ((uint64_t)frequency / step + 1ULL) * step;
+    if (nextFrequency > SI5351_CLK0_MAX_HZ) {
+      nextFrequency = SI5351_CLK0_MAX_HZ;
+    }
+  } else {
+    if (frequency <= SI5351_CLK0_MIN_HZ) {
+      return SI5351_CLK0_MIN_HZ;
+    }
+
+    nextFrequency = ((uint64_t)(frequency - 1UL) / step) * step;
+    if (nextFrequency < SI5351_CLK0_MIN_HZ) {
+      nextFrequency = SI5351_CLK0_MIN_HZ;
+    }
+  }
+
+  return (uint32_t)nextFrequency;
+}
+
+static void menuProcessInput(uint32_t now) {
+  const bool longPress = encoderTakeLongPress();
+  const bool shortPress = encoderTakeButtonPress();
+  const int8_t steps = encoderTakeSteps();
+
+  if (longPress) {
+    gCurrentMenu =
+        (MenuId)(((uint8_t)gCurrentMenu + 1U) % MENU_COUNT);
+    return;
+  }
+
+  switch (gCurrentMenu) {
+    case MENU_COUNTER:
+      break;
+
+    case MENU_CLK0:
+      if (shortPress) {
+        gClk0EditPosition =
+            (uint8_t)((gClk0EditPosition + 1U) % 9U);
+      }
+
+      if (steps == 0) break;
+
+      if (gClk0EditPosition < 8U) {
+        uint32_t newFrequency = gClk0FrequencyHz;
+        const int8_t direction = (steps > 0) ? 1 : -1;
+        const int16_t count = (steps > 0) ? steps : -(int16_t)steps;
+
+        for (int16_t i = 0; i < count; ++i) {
+          newFrequency = clk0StepFrequency(
+              newFrequency, clk0EditSteps[gClk0EditPosition], direction);
+        }
+
+        if (newFrequency != gClk0FrequencyHz) {
+          gClk0FrequencyHz = newFrequency;
+          si.set_freq(gClk0FrequencyHz);
+          clk0MarkSettingsChanged(now);
+        }
+      } else {
+        int16_t newPower = (int16_t)gClk0PowerLevel + steps;
+
+        if (newPower < 0) newPower = 0;
+        if (newPower > 3) newPower = 3;
+
+        if ((uint8_t)newPower != gClk0PowerLevel) {
+          gClk0PowerLevel = (uint8_t)newPower;
+          si.set_power(0, gClk0PowerLevel);
+          si.set_freq(gClk0FrequencyHz);
+          clk0MarkSettingsChanged(now);
+        }
+      }
+      break;
+
+    default:
+      break;
+  }
 }
 
 // Состояние GPS-приёмника и NMEA.
@@ -1090,6 +1316,30 @@ static void applySavedReference() {
   updateGateReferenceCounts();
 }
 
+static void loadClk0Settings() {
+  uint32_t savedFrequency = SI5351_CLK0_DEFAULT_HZ;
+  uint8_t savedPower = SI5351_CLK0_DEFAULT_POWER;
+
+  EEPROM.get(EEPROM_CLK0_FREQUENCY_ADDR, savedFrequency);
+  EEPROM.get(EEPROM_CLK0_POWER_ADDR, savedPower);
+
+  if (savedFrequency < SI5351_CLK0_MIN_HZ ||
+      savedFrequency > SI5351_CLK0_MAX_HZ ||
+      savedPower > 3U) {
+    gClk0FrequencyHz = SI5351_CLK0_DEFAULT_HZ;
+    gClk0PowerLevel = SI5351_CLK0_DEFAULT_POWER;
+    gClk0SettingsSaved = false;
+  } else {
+    gClk0FrequencyHz = savedFrequency;
+    gClk0PowerLevel = savedPower;
+    gClk0SettingsSaved = true;
+  }
+
+  gSavedClk0FrequencyHz = gClk0FrequencyHz;
+  gSavedClk0PowerLevel = gClk0PowerLevel;
+  gClk0SettingsDirty = false;
+}
+
 static void resetCountersAfterFlashWrite() {
   // На время записи Flash останавливаем счётчики и их IRQ:
   // после перезапуска начинаем новые чистые измерительные базы.
@@ -1181,6 +1431,32 @@ static void gpsTrySaveReference(uint32_t now) {
   resetCountersAfterFlashWrite();
   readGpsPpsSnapshot(gGpsPpsSequenceAtLastSave, ignoredReferenceCount);
   gHasSavedReferenceThisSession = true;
+}
+
+static void clk0TrySaveSettings(uint32_t now) {
+  if (!gClk0SettingsDirty ||
+      (uint32_t)(now - gClk0SettingsLastChangeMs) <
+          CLK0_SETTINGS_SAVE_DELAY_MS) {
+    return;
+  }
+
+  // Как и GPS-калибровка, пользовательские настройки записываются
+  // только при остановленном измерении и простое входа GP7.
+  if (measuring || measurementPending ||
+      (uint32_t)(now - lastPulseMs) < GPS_SAVE_IDLE_MS) {
+    return;
+  }
+
+  EEPROM.put(EEPROM_CLK0_FREQUENCY_ADDR, gClk0FrequencyHz);
+  EEPROM.put(EEPROM_CLK0_POWER_ADDR, gClk0PowerLevel);
+  EEPROM.commit();
+
+  gSavedClk0FrequencyHz = gClk0FrequencyHz;
+  gSavedClk0PowerLevel = gClk0PowerLevel;
+  gClk0SettingsDirty = false;
+  gClk0SettingsSaved = true;
+
+  resetCountersAfterFlashWrite();
 }
 
 // ------------------------------------------------------------
@@ -1551,6 +1827,7 @@ void setup() {
   // Считываем последнюю непосредственно измеренную частоту TCXO.
   EEPROM.begin(EEPROM_SIZE);
   applySavedReference();
+  loadClk0Settings();
 
   oledBegin();
   initFrequencyCounters();
@@ -1582,7 +1859,10 @@ void setup() {
   gGpsPpsSequenceAtBoot = 0;
   gGpsPpsSequenceAtLastSave = gGpsPpsSequenceAtBoot;
 
-  oledShowFrequency(0, false, false, false, gWorkingReferenceMicroHz);
+  oledShowMenu(MENU_COUNTER, 0, -1, false,
+               gClk0PowerLevel, false,
+               false, false, false,
+               gWorkingReferenceMicroHz, true);
 }
 
 // ============================================================
@@ -1593,6 +1873,7 @@ void loop() {
   const uint32_t now = millis();
 
   encoderUpdate(now);
+  menuProcessInput(now);
 
   // NMEA и UBX разбираются потоково, без ожидания и динамической памяти.
   gpsReadSerial(now);
@@ -1631,7 +1912,8 @@ void loop() {
   // Общая фаза мигания CNT и SAT переключается каждые 250 мс.
   // Каждый индикатор использует её только при своём активном условии.
   const bool blinkNeeded =
-      measuring || measurementPending || gpsDataValid;
+      measuring || measurementPending || gpsDataValid ||
+      gCurrentMenu == MENU_CLK0;
 
   if (blinkNeeded) {
     if (!blinkPhaseActive) {
@@ -1699,14 +1981,28 @@ void loop() {
   // Сохраняем абсолютную частоту при выполнении PPS-порогов,
   // наличии валидного GPS и отсутствии активности на входе B.
   gpsTrySaveReference(now);
+  clk0TrySaveSettings(millis());
 
   if ((uint32_t)(now - lastDisplayMs) >= DISPLAY_INTERVAL_MS) {
     lastDisplayMs += DISPLAY_INTERVAL_MS;
 
-    oledShowFrequency(displayedFrequencyHz,
-                      (measuring || measurementPending) && blinkPhaseOn,
-                      gpsReceiverPresent,
-                      gpsDataValid && blinkPhaseOn,
-                      gWorkingReferenceMicroHz);
+    const bool clk0Menu = (gCurrentMenu == MENU_CLK0);
+    const uint32_t menuFrequency =
+        clk0Menu ? gClk0FrequencyHz : displayedFrequencyHz;
+    const int8_t selectedDigit =
+        (clk0Menu && gClk0EditPosition < 8U) ?
+            (int8_t)(gClk0EditPosition + 1U) : -1;
+
+    oledShowMenu((uint8_t)gCurrentMenu,
+                 menuFrequency,
+                 selectedDigit,
+                 clk0Menu && gClk0EditPosition < 8U && !blinkPhaseOn,
+                 gClk0PowerLevel,
+                 clk0Menu && gClk0EditPosition == 8U && !blinkPhaseOn,
+                 (measuring || measurementPending) && blinkPhaseOn,
+                 gpsReceiverPresent,
+                 gpsDataValid && blinkPhaseOn,
+                 gWorkingReferenceMicroHz,
+                 !clk0Menu || (gClk0SettingsSaved && !gClk0SettingsDirty));
   }
 }
