@@ -1034,8 +1034,6 @@ static void si5351correction() {
   if (xtalHz == si5351AppliedXtalHz) return;
 
   si.set_xtal_freq(xtalHz);
-  //si.set_power(0, SI5351_CLK_DRIVE_8MA);
-  //si.set_freq(SI5351_CLK0_HZ);
   si.update_freq(0);
 
   si5351AppliedXtalHz = xtalHz;
