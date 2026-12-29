@@ -1799,9 +1799,6 @@ static void gpsParseSentence(char *sentence, uint32_t now) {
   }
 }
 
-static void gpsUbxAddChecksum  }
-}
-
 static void gpsUbxAddChecksum(uint8_t value) {
   gpsUbxChecksumA = (uint8_t)(gpsUbxChecksumA + value);
   gpsUbxChecksumB = (uint8_t)(gpsUbxChecksumB + gpsUbxChecksumA);
