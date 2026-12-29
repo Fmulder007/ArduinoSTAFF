@@ -98,7 +98,8 @@
 enum MenuId : uint8_t {
   MENU_COUNTER = 0,
   MENU_CLK0 = 1,
-  MENU_COUNT = 2
+  MENU_GPS = 2,
+  MENU_COUNT = 3
 };
 
 // Коэффициент внешнего прескалера на входе B.
@@ -558,6 +559,9 @@ static const uint8_t glyphW[5] = {0x7F, 0x20, 0x18, 0x20, 0x7F};
 static const uint8_t glyphE[5] = {0x7F, 0x49, 0x49, 0x49, 0x41};
 static const uint8_t glyphR[5] = {0x7F, 0x09, 0x19, 0x29, 0x46};
 static const uint8_t glyphV[5] = {0x07, 0x18, 0x60, 0x18, 0x07};
+static const uint8_t glyphU[5] = {0x3F, 0x40, 0x40, 0x40, 0x3F};
+static const uint8_t glyphDot[5] = {0x00, 0x60, 0x60, 0x00, 0x00};
+static const uint8_t glyphDash[5] = {0x08, 0x08, 0x08, 0x08, 0x08};
 
 static void oledCommandList(const uint8_t *commands, size_t count) {
   OLED_WIRE.beginTransmission(OLED_I2C_ADDRESS);
@@ -660,6 +664,9 @@ static const uint8_t *oledGlyph(char c) {
     case 'E': return glyphE;
     case 'R': return glyphR;
     case 'V': return glyphV;
+    case 'U': return glyphU;
+    case '.': return glyphDot;
+    case '-': return glyphDash;
     default:  return nullptr;
   }
 }
@@ -883,6 +890,75 @@ static void oledShowMenu(MenuId menuId,
   if (gpsPresent) {
     oledDrawText("SAT", 50, bottomY, gpsInverted);
   }
+
+  oledFlush();
+}
+
+static void oledShowGpsMenu(bool coordinatesValid,
+                            uint32_t latitudeE6,
+                            char latitudeHemisphere,
+                            uint32_t longitudeE6,
+                            char longitudeHemisphere,
+                            uint8_t satellitesVisible,
+                            uint8_t satellitesUsed,
+                            bool gpsPresent,
+                            bool gpsInverted,
+                            bool countInverted,
+                            bool showSaveDot) {
+  oledClear();
+
+  char latitudeText[16] = "LAT --.------";
+  char longitudeText[16] = "LON ---.------";
+
+  if (coordinatesValid) {
+    const uint32_t latitudeDegrees = latitudeE6 / 1000000UL;
+    uint32_t latitudeFraction = latitudeE6 % 1000000UL;
+    const uint32_t longitudeDegrees = longitudeE6 / 1000000UL;
+    uint32_t longitudeFraction = longitudeE6 % 1000000UL;
+
+    latitudeText[4] = (char)('0' + (latitudeDegrees / 10U) % 10U);
+    latitudeText[5] = (char)('0' + latitudeDegrees % 10U);
+    latitudeText[6] = '.';
+    for (int8_t i = 12; i >= 7; --i) {
+      latitudeText[i] = (char)('0' + latitudeFraction % 10U);
+      latitudeFraction /= 10U;
+    }
+    latitudeText[13] = latitudeHemisphere;
+    latitudeText[14] = '\0';
+
+    longitudeText[4] = (char)('0' + (longitudeDegrees / 100U) % 10U);
+    longitudeText[5] = (char)('0' + (longitudeDegrees / 10U) % 10U);
+    longitudeText[6] = (char)('0' + longitudeDegrees % 10U);
+    longitudeText[7] = '.';
+    for (int8_t i = 13; i >= 8; --i) {
+      longitudeText[i] = (char)('0' + longitudeFraction % 10U);
+      longitudeFraction /= 10U;
+    }
+    longitudeText[14] = longitudeHemisphere;
+    longitudeText[15] = '\0';
+  }
+
+  oledDrawText(latitudeText, 16, 0);
+  oledDrawText(longitudeText, 16, 9);
+
+  // Нижняя строка: 2. CNT SAT Vxx Uxx.
+  oledDrawText("2.", 4, 25);
+  if (showSaveDot) {
+    oledFillRect(10, 30, 2, 2);
+  }
+
+  oledDrawText("CNT", 20, 25, countInverted);
+  if (gpsPresent) {
+    oledDrawText("SAT", 50, 25, gpsInverted);
+  }
+
+  oledDrawText("V", 74, 25);
+  oledDrawDigit((uint8_t)(satellitesVisible / 10U), 80, 25, 1);
+  oledDrawDigit((uint8_t)(satellitesVisible % 10U), 86, 25, 1);
+
+  oledDrawText("U", 94, 25);
+  oledDrawDigit((uint8_t)(satellitesUsed / 10U), 100, 25, 1);
+  oledDrawDigit((uint8_t)(satellitesUsed % 10U), 106, 25, 1);
 
   oledFlush();
 }
@@ -1168,6 +1244,16 @@ static bool gpsRmcValid = false;
 static uint32_t gpsGgaLastMs = 0;
 static uint32_t gpsRmcLastMs = 0;
 static bool gpsDataValid = false;
+
+// Данные GPS для информационного меню 2.
+static bool gpsCoordinatesValid = false;
+static uint32_t gpsLatitudeE6 = 0;
+static uint32_t gpsLongitudeE6 = 0;
+static char gpsLatitudeHemisphere = 'N';
+static char gpsLongitudeHemisphere = 'E';
+static uint8_t gpsSatellitesVisible = 0;
+static uint8_t gpsSatellitesUsed = 0;
+static uint32_t gpsGsvLastMs = 0;
 
 static bool gpsReceiverPresent = false;
 static uint32_t gpsLastResponseMs = 0;
@@ -1561,6 +1647,80 @@ static bool gpsPositiveInteger(const char *value) {
   return number > 0;
 }
 
+static bool gpsParseUnsigned8(const char *value, uint8_t &result) {
+  if (!value || !*value) return false;
+
+  uint16_t number = 0;
+  while (*value) {
+    if (*value < '0' || *value > '9') return false;
+    number = number * 10U + (uint16_t)(*value - '0');
+    if (number > 99U) return false;
+    ++value;
+  }
+
+  result = (uint8_t)number;
+  return true;
+}
+
+// Преобразует NMEA ddmm.mmm... или dddmm.mmm... в градусы * 1e6.
+static bool gpsParseCoordinateE6(const char *value,
+                                 uint8_t degreeDigits,
+                                 uint32_t &coordinateE6) {
+  if (!value || degreeDigits < 2 || degreeDigits > 3) return false;
+
+  uint32_t degrees = 0;
+  const char *p = value;
+
+  for (uint8_t i = 0; i < degreeDigits; ++i) {
+    if (*p < '0' || *p > '9') return false;
+    degrees = degrees * 10UL + (uint32_t)(*p - '0');
+    ++p;
+  }
+
+  if (p[0] < '0' || p[0] > '9' ||
+      p[1] < '0' || p[1] > '9') {
+    return false;
+  }
+
+  uint32_t minutes = (uint32_t)(p[0] - '0') * 10UL +
+                     (uint32_t)(p[1] - '0');
+  p += 2;
+
+  uint32_t fraction = 0;
+  uint8_t fractionDigits = 0;
+
+  if (*p == '.') {
+    ++p;
+    while (*p >= '0' && *p <= '9') {
+      if (fractionDigits < 6U) {
+        fraction = fraction * 10UL + (uint32_t)(*p - '0');
+        ++fractionDigits;
+      }
+      ++p;
+    }
+  }
+
+  if (*p != '\0') return false;
+
+  while (fractionDigits < 6U) {
+    fraction *= 10UL;
+    ++fractionDigits;
+  }
+
+  const uint32_t minutesE6 = minutes * 1000000UL + fraction;
+  const uint32_t degreeLimit = (degreeDigits == 2U) ? 90UL : 180UL;
+
+  if (minutesE6 >= 60000000UL ||
+      degrees > degreeLimit ||
+      (degrees == degreeLimit && minutesE6 != 0)) {
+    return false;
+  }
+
+  coordinateE6 =
+      degrees * 1000000UL + (minutesE6 + 30UL) / 60UL;
+  return true;
+}
+
 static void gpsParseSentence(char *sentence, uint32_t now) {
   if (!sentence || sentence[0] != '$') return;
 
@@ -1597,12 +1757,32 @@ static void gpsParseSentence(char *sentence, uint32_t now) {
   // GP/GN и другие двухсимвольные talker ID поддерживаются одинаково.
   const char *type = fields[0] + 3;
 
-  if (strcmp(type, "GGA") == 0 && fieldCount > 6) {
+  if (strcmp(type, "GGA") == 0 && fieldCount > 7) {
     gpsGgaSeen = true;
     gpsGgaLastMs = now;
     gpsGgaValid =
         gpsValidUtcTime(fields[1]) &&
         gpsPositiveInteger(fields[6]);
+
+    gpsCoordinatesValid = false;
+    gpsSatellitesUsed = 0;
+
+    uint8_t satellitesUsed = 0;
+    if (gpsParseUnsigned8(fields[7], satellitesUsed)) {
+      gpsSatellitesUsed = satellitesUsed;
+    }
+
+    if (gpsGgaValid &&
+        gpsParseCoordinateE6(fields[2], 2, gpsLatitudeE6) &&
+        gpsParseCoordinateE6(fields[4], 3, gpsLongitudeE6) &&
+        (strcmp(fields[3], "N") == 0 ||
+         strcmp(fields[3], "S") == 0) &&
+        (strcmp(fields[5], "E") == 0 ||
+         strcmp(fields[5], "W") == 0)) {
+      gpsLatitudeHemisphere = fields[3][0];
+      gpsLongitudeHemisphere = fields[5][0];
+      gpsCoordinatesValid = true;
+    }
   } else if (strcmp(type, "RMC") == 0 && fieldCount > 9) {
     gpsRmcSeen = true;
     gpsRmcLastMs = now;
@@ -1610,7 +1790,16 @@ static void gpsParseSentence(char *sentence, uint32_t now) {
         gpsValidUtcTime(fields[1]) &&
         strcmp(fields[2], "A") == 0 &&
         gpsValidDate(fields[9]);
+  } else if (strcmp(type, "GSV") == 0 && fieldCount > 3) {
+    uint8_t visible = 0;
+    if (gpsParseUnsigned8(fields[3], visible)) {
+      gpsSatellitesVisible = visible;
+      gpsGsvLastMs = now;
+    }
   }
+}
+
+static void gpsUbxAddChecksum  }
 }
 
 static void gpsUbxAddChecksum(uint8_t value) {
@@ -1761,6 +1950,10 @@ static void gpsUpdateReceiverPresence(uint32_t now) {
     gpsRmcSeen = false;
     gpsGgaValid = false;
     gpsRmcValid = false;
+    gpsCoordinatesValid = false;
+    gpsSatellitesVisible = 0;
+    gpsSatellitesUsed = 0;
+    gpsGsvLastMs = 0;
     resetGpsCalibration();
   }
 }
@@ -1794,6 +1987,18 @@ static void gpsSendVersionPoll(uint32_t now) {
 }
 
 static void gpsUpdateValidity(uint32_t now) {
+  if (gpsGsvLastMs != 0 &&
+      (uint32_t)(now - gpsGsvLastMs) > GPS_VALID_TIMEOUT_MS) {
+    gpsSatellitesVisible = 0;
+    gpsGsvLastMs = 0;
+  }
+
+  if (gpsGgaSeen &&
+      (uint32_t)(now - gpsGgaLastMs) > GPS_VALID_TIMEOUT_MS) {
+    gpsCoordinatesValid = false;
+    gpsSatellitesUsed = 0;
+  }
+
   gpsDataValid =
       gpsReceiverPresent &&
       gpsGgaSeen && gpsRmcSeen &&
@@ -2035,18 +2240,32 @@ void loop() {
         (clk0Menu && gClk0EditMode && gClk0EditPosition < 8U) ?
             (int8_t)(gClk0EditPosition + 1U) : -1;
 
-    oledShowMenu(gCurrentMenu,
-                 menuFrequency,
-                 selectedDigit,
-                 clk0Menu && gClk0EditMode &&
-                     gClk0EditPosition < 8U && !blinkPhaseOn,
-                 gClk0PowerLevel,
-                 clk0Menu && gClk0EditMode &&
-                     gClk0EditPosition == 8U && !blinkPhaseOn,
-                 (measuring || measurementPending) && blinkPhaseOn,
-                 gpsReceiverPresent,
-                 gpsDataValid && blinkPhaseOn,
-                 gWorkingReferenceMicroHz,
-                 gClk0SettingsSaved && !gClk0SettingsDirty);
+    if (gCurrentMenu == MENU_GPS) {
+      oledShowGpsMenu(gpsDataValid && gpsCoordinatesValid,
+                      gpsLatitudeE6,
+                      gpsLatitudeHemisphere,
+                      gpsLongitudeE6,
+                      gpsLongitudeHemisphere,
+                      gpsSatellitesVisible,
+                      gpsDataValid ? gpsSatellitesUsed : 0,
+                      gpsReceiverPresent,
+                      gpsDataValid && blinkPhaseOn,
+                      (measuring || measurementPending) && blinkPhaseOn,
+                      gClk0SettingsSaved && !gClk0SettingsDirty);
+    } else {
+      oledShowMenu(gCurrentMenu,
+                   menuFrequency,
+                   selectedDigit,
+                   clk0Menu && gClk0EditMode &&
+                       gClk0EditPosition < 8U && !blinkPhaseOn,
+                   gClk0PowerLevel,
+                   clk0Menu && gClk0EditMode &&
+                       gClk0EditPosition == 8U && !blinkPhaseOn,
+                   (measuring || measurementPending) && blinkPhaseOn,
+                   gpsReceiverPresent,
+                   gpsDataValid && blinkPhaseOn,
+                   gWorkingReferenceMicroHz,
+                   gClk0SettingsSaved && !gClk0SettingsDirty);
+    }
   }
 }
