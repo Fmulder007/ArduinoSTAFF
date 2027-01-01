@@ -99,7 +99,8 @@ enum MenuId : uint8_t {
   MENU_COUNTER = 0,
   MENU_CLK0 = 1,
   MENU_GPS = 2,
-  MENU_COUNT = 3
+  MENU_REF_CAL = 3,
+  MENU_COUNT = 4
 };
 
 // Коэффициент внешнего прескалера на входе B.
@@ -873,6 +874,12 @@ static void oledShowMenu(MenuId menuId,
       break;
     }
 
+    case MENU_REF_CAL:
+      oledDrawText("REF CAL", 33, middleY);
+      oledFillRect(78, middleY + 3, 2, 2);
+      oledDrawText("HZ", 84, middleY);
+      break;
+
     case MENU_COUNTER:
     default:
       oledDrawReference(referenceMicroHz, middleY);
@@ -1111,6 +1118,8 @@ static void si5351init() {
   si5351AppliedXtalHz = xtalHz;
 }
 static void si5351correction() {
+  if (gCurrentMenu == MENU_REF_CAL) return;
+
   const uint32_t xtalHz = si5351ReferenceHz();
   if (xtalHz == si5351AppliedXtalHz) return;
 
@@ -1129,30 +1138,33 @@ static void clk0MarkSettingsChanged(uint32_t now) {
   gClk0SettingsDirty =
       (gClk0FrequencyHz != gSavedClk0FrequencyHz) ||
       (gClk0PowerLevel != gSavedClk0PowerLevel) ||
-      (gClk0EditPosition != gSavedClk0EditPosition);
+      (gClk0EditPosition != gSavedClk0EditPosition) ||
+      (gWorkingReferenceMicroHz != gSavedReferenceMicroHz);
 
   if (gClk0SettingsDirty) {
     gClk0SettingsLastChangeMs = now;
   }
 }
 
-static uint32_t clk0StepFrequency(uint32_t frequency, uint32_t step,
-                                  int8_t direction) {
+static uint32_t menuStepFrequency(uint32_t frequency, uint32_t step,
+                                   int8_t direction,
+                                   uint32_t minimumFrequency,
+                                   uint32_t maximumFrequency) {
   uint64_t nextFrequency;
 
   if (direction > 0) {
     nextFrequency = ((uint64_t)frequency / step + 1ULL) * step;
-    if (nextFrequency > SI5351_CLK0_MAX_HZ) {
-      nextFrequency = SI5351_CLK0_MAX_HZ;
+    if (nextFrequency > maximumFrequency) {
+      nextFrequency = maximumFrequency;
     }
   } else {
-    if (frequency <= SI5351_CLK0_MIN_HZ) {
-      return SI5351_CLK0_MIN_HZ;
+    if (frequency <= minimumFrequency) {
+      return minimumFrequency;
     }
 
     nextFrequency = ((uint64_t)(frequency - 1UL) / step) * step;
-    if (nextFrequency < SI5351_CLK0_MIN_HZ) {
-      nextFrequency = SI5351_CLK0_MIN_HZ;
+    if (nextFrequency < minimumFrequency) {
+      nextFrequency = minimumFrequency;
     }
   }
 
@@ -1165,13 +1177,28 @@ static void menuProcessInput(uint32_t now) {
   const int8_t steps = encoderTakeSteps();
 
   if (longPress) {
+    if (gCurrentMenu == MENU_REF_CAL) {
+      gWorkingReferenceMicroHz =
+          (uint64_t)si5351AppliedXtalHz * REF_FREQ_SCALE;
+      updateGateReferenceCounts();
+      clk0MarkSettingsChanged(now);
+    }
+
     gCurrentMenu =
         (MenuId)(((uint8_t)gCurrentMenu + 1U) % MENU_COUNT);
+
+    if (gCurrentMenu == MENU_REF_CAL && gClk0EditPosition >= 8U) {
+      gClk0EditPosition = 7U;
+    }
+
     gClk0EditMode = false;
     return;
   }
 
-  if (gCurrentMenu != MENU_CLK0) {
+  const bool clk0Menu = (gCurrentMenu == MENU_CLK0);
+  const bool refCalMenu = (gCurrentMenu == MENU_REF_CAL);
+
+  if (!clk0Menu && !refCalMenu) {
     return;
   }
 
@@ -1186,29 +1213,46 @@ static void menuProcessInput(uint32_t now) {
   }
 
   if (shortPress) {
+    const uint8_t positionCount = refCalMenu ? 8U : 9U;
     gClk0EditPosition =
-        (uint8_t)((gClk0EditPosition + 1U) % 9U);
+        (uint8_t)((gClk0EditPosition + 1U) % positionCount);
     gClk0EditLastActivityMs = now;
-    clk0MarkSettingsChanged(now);
+
+    if (clk0Menu) {
+      clk0MarkSettingsChanged(now);
+    }
   }
 
   if (steps != 0) {
     gClk0EditLastActivityMs = now;
 
     if (gClk0EditPosition < 8U) {
-      uint32_t newFrequency = gClk0FrequencyHz;
+      const uint32_t currentFrequency =
+          clk0Menu ? gClk0FrequencyHz : si5351AppliedXtalHz;
+      uint32_t newFrequency = currentFrequency;
+      const uint32_t minimumFrequency =
+          clk0Menu ? SI5351_CLK0_MIN_HZ : REF_MIN_HZ;
+      const uint32_t maximumFrequency =
+          clk0Menu ? SI5351_CLK0_MAX_HZ : REF_MAX_HZ;
       const int8_t direction = (steps > 0) ? 1 : -1;
       const int16_t count = (steps > 0) ? steps : -(int16_t)steps;
 
       for (int16_t i = 0; i < count; ++i) {
-        newFrequency = clk0StepFrequency(
-            newFrequency, clk0EditSteps[gClk0EditPosition], direction);
+        newFrequency = menuStepFrequency(
+            newFrequency, clk0EditSteps[gClk0EditPosition], direction,
+            minimumFrequency, maximumFrequency);
       }
 
-      if (newFrequency != gClk0FrequencyHz) {
-        gClk0FrequencyHz = newFrequency;
-        si.set_freq(gClk0FrequencyHz);
-        clk0MarkSettingsChanged(now);
+      if (newFrequency != currentFrequency) {
+        if (clk0Menu) {
+          gClk0FrequencyHz = newFrequency;
+          si.set_freq(gClk0FrequencyHz);
+          clk0MarkSettingsChanged(now);
+        } else {
+          si5351AppliedXtalHz = newFrequency;
+          si.set_xtal_freq(si5351AppliedXtalHz);
+          si.update_freq(0);
+        }
       }
     } else {
       int16_t newPower = (int16_t)gClk0PowerLevel + steps;
@@ -1511,6 +1555,10 @@ static void resetCountersAfterFlashWrite() {
 }
 
 static void gpsTrySaveReference(uint32_t now) {
+  if (gCurrentMenu == MENU_REF_CAL || gClk0SettingsDirty) {
+    return;
+  }
+
   if (!gpsDataValid ||
       gpsCalibrationSampleCount < GPS_CALIBRATION_BUFFER_SIZE) {
     return;
@@ -1559,7 +1607,7 @@ static void gpsTrySaveReference(uint32_t now) {
 }
 
 static void clk0TrySaveSettings(uint32_t now) {
-  if (!gClk0SettingsDirty ||
+  if (gCurrentMenu == MENU_REF_CAL || !gClk0SettingsDirty ||
       (uint32_t)(now - gClk0SettingsLastChangeMs) <
           CLK0_SETTINGS_SAVE_DELAY_MS) {
     return;
@@ -1575,8 +1623,12 @@ static void clk0TrySaveSettings(uint32_t now) {
   EEPROM.put(EEPROM_CLK0_FREQUENCY_ADDR, gClk0FrequencyHz);
   EEPROM.put(EEPROM_CLK0_POWER_ADDR, gClk0PowerLevel);
   EEPROM.put(EEPROM_CLK0_POSITION_ADDR, gClk0EditPosition);
+  if (gWorkingReferenceMicroHz != gSavedReferenceMicroHz) {
+    EEPROM.put(EEPROM_REFERENCE_ADDR, gWorkingReferenceMicroHz);
+  }
   EEPROM.commit();
 
+  gSavedReferenceMicroHz = gWorkingReferenceMicroHz;
   gSavedClk0FrequencyHz = gClk0FrequencyHz;
   gSavedClk0PowerLevel = gClk0PowerLevel;
   gSavedClk0EditPosition = gClk0EditPosition;
@@ -2176,8 +2228,11 @@ void loop() {
     lastBlinkMs = now;
   }
 
-  // GPS-калибровка выполняется по фронтам 1PPS.
-  gpsProcessPps();
+  // GPS-калибровка приостанавливается на время ручной настройки опоры.
+  // Буфер сохраняется; после выхода пропущенные PPS будут учтены как разрыв.
+  if (gCurrentMenu != MENU_REF_CAL) {
+    gpsProcessPps();
+  }
   si5351correction();
 
   // Первое окно после обнаружения сигнала полностью отбрасываем.
@@ -2231,10 +2286,13 @@ void loop() {
     lastDisplayMs += DISPLAY_INTERVAL_MS;
 
     const bool clk0Menu = (gCurrentMenu == MENU_CLK0);
+    const bool refCalMenu = (gCurrentMenu == MENU_REF_CAL);
+    const bool frequencyEditMenu = clk0Menu || refCalMenu;
     const uint32_t menuFrequency =
-        clk0Menu ? gClk0FrequencyHz : displayedFrequencyHz;
+        clk0Menu ? gClk0FrequencyHz :
+        refCalMenu ? si5351AppliedXtalHz : displayedFrequencyHz;
     const int8_t selectedDigit =
-        (clk0Menu && gClk0EditMode && gClk0EditPosition < 8U) ?
+        (frequencyEditMenu && gClk0EditMode && gClk0EditPosition < 8U) ?
             (int8_t)(gClk0EditPosition + 1U) : -1;
 
     if (gCurrentMenu == MENU_GPS) {
@@ -2253,7 +2311,7 @@ void loop() {
       oledShowMenu(gCurrentMenu,
                    menuFrequency,
                    selectedDigit,
-                   clk0Menu && gClk0EditMode &&
+                   frequencyEditMenu && gClk0EditMode &&
                        gClk0EditPosition < 8U && !blinkPhaseOn,
                    gClk0PowerLevel,
                    clk0Menu && gClk0EditMode &&
@@ -2262,7 +2320,9 @@ void loop() {
                    gpsReceiverPresent,
                    gpsDataValid && blinkPhaseOn,
                    gWorkingReferenceMicroHz,
-                   gClk0SettingsSaved && !gClk0SettingsDirty);
+                   gClk0SettingsSaved && !gClk0SettingsDirty &&
+                       (!refCalMenu ||
+                        si5351AppliedXtalHz == si5351ReferenceHz()));
     }
   }
 }
